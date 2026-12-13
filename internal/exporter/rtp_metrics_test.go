@@ -44,6 +44,7 @@ func TestUpdateRTPMetricsQuality(t *testing.T) {
 	}{
 		{"strict and default discard", 63 * time.Millisecond, 3.1791, 1.4010, 4.4093, 4.4093, 61.5333},
 		{"generous buffer discards", 210 * time.Millisecond, 1.1030, 1.1030, 3.1791, 4.4093, 14.0333},
+		{"adaptive discards", 525 * time.Millisecond, 1.1030, 1.1030, 1.1030, 3.1791, 14.0333},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

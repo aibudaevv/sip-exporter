@@ -897,8 +897,10 @@ The exporter uses fixed assumptions for codec impairment (`Ie`) and loss robustn
 packet sizes and receiver packet loss concealment (PLC) methods. A passive sensor cannot
 determine the receiver's PLC method from RTP headers.
 
-Profile selection ignores case. The `codec` label retains the original spelling from SDP
-or the static RTP name when no mapping is available.
+The `codec` label preserves the name from SDP `a=rtpmap`, even if the name has no matching
+MOS profile. In that case the exporter uses the **Other** coefficients. Without an SDP
+mapping, the exporter uses the static RTP name if known, or `codec="other"` for unresolved
+payload types, including dynamic PTs (96–127). Profile selection ignores case.
 
 | Codec | Ie | Bpl |
 |---|---:|---:|
@@ -910,8 +912,10 @@ or the static RTP name when no mapping is available.
 
 > **Upgrading from 1.11.3** — The corrected loss calculation can lower all four RTP MOS
 > estimates and the R-factor. With PCMU, 5% loss and zero jitter, MOS falls from 4.30 to 3.18.
-> This crosses the example `RTPMOSLow` threshold of 3.5. Check the upgrade time when comparing
-> historical values or investigating new alerts. Endpoint-reported voice quality is unchanged.
+> This crosses the example `RTPMOSLow` threshold of 3.5. Corrected profile selection for SDP
+> names such as `G729` and `pcmu` can also change MOS and R-factor even when network conditions
+> stay the same. Check the upgrade time when comparing historical values or investigating
+> new alerts. Endpoint-reported voice quality is unchanged.
 
 > **Correlation limitation:** RTP first matches an SDP-advertised endpoint by destination,
 > then by source fallback. A destination-correlated packet may learn one source-port alias for

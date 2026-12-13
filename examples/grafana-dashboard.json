@@ -681,23 +681,23 @@
           "fieldConfig": {
             "defaults": {
               "color": {
-                "mode": "palette-classic"
+                "mode": "thresholds"
               },
               "mappings": [],
               "thresholds": {
                 "mode": "absolute",
                 "steps": [
                   {
-                    "color": "green",
+                    "color": "red",
                     "value": null
                   },
                   {
                     "color": "yellow",
-                    "value": 1
+                    "value": 3.5
                   },
                   {
-                    "color": "red",
-                    "value": 3
+                    "color": "green",
+                    "value": 4
                   }
                 ]
               },
