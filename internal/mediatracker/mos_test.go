@@ -10,6 +10,7 @@ import (
 func TestMOSFromR(t *testing.T) {
 	require.InDelta(t, 1.0, mosFromR(-10), 0.0001) // R<0 → 1.0
 	require.InDelta(t, 1.0, mosFromR(0), 0.0001)   // R=0 → 1.0
+	require.InDelta(t, 1.0, mosFromR(5), 0.0001)   // polynomial dips below 1 for small positive R
 	require.InDelta(t, 4.5, mosFromR(100), 0.0001) // R=100 → 4.5
 	require.InDelta(t, 4.5, mosFromR(150), 0.0001) // R>100 → 4.5
 	// mid-range is within [1,4.5]
@@ -17,25 +18,74 @@ func TestMOSFromR(t *testing.T) {
 	require.True(t, mid > 1.0 && mid < 4.5)
 }
 
-func TestComputeMOSPCMUClean(t *testing.T) {
-	// G.711, no loss/jitter → R=93.2 → MOS≈4.41
-	mos := ComputeMOS("PCMU", 0, 0)
-	require.InDelta(t, 4.41, mos, 0.02)
+func TestPacketLossQuality(t *testing.T) {
+	// G.107 (06/2015), equations 7-29 and B-4, with R0=93.2, BurstR=1
+	// and the exporter's assumed Ie/Bpl values. Loss inputs are fractions.
+	tests := []struct {
+		name, codec          string
+		loss, wantR, wantMOS float64
+	}{
+		{"clean", "PCMU", 0, 93.2, 4.4093},
+		{"one percent", "PCMU", 0.01, 84.5636, 4.1842},
+		{"three percent", "PCMU", 0.03, 71.2769, 3.6563},
+		{"five percent", "PCMU", 0.05, 61.5333, 3.1791},
+		{"ten percent", "PCMU", 0.10, 45.7, 2.3511},
+		{"twenty percent", "PCMU", 0.20, 29.8667, 1.6035},
+		{"G.726-32", "G.726-32", 0.05, 67.8667, 3.4954},
+		{"G.723", "G.723", 0.10, 50.6138, 2.6072},
+		{"G.729", "G.729", 0.05, 64.7, 3.3396},
+		{"unknown", "other", 0.05, 54.8667, 2.8314},
+		{"unknown at full loss", "other", 1, 5.9273, 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.InDelta(t, tt.wantR, ComputeRFactor(tt.codec, tt.loss, 0), 0.0001)
+			require.InDelta(t, tt.wantMOS, ComputeMOS(tt.codec, tt.loss, 0), 0.0001)
+		})
+	}
 }
 
-func TestComputeMOSPCMULossReducesMOS(t *testing.T) {
-	clean := ComputeMOS("PCMU", 0, 0)
-	degraded := ComputeMOS("PCMU", 0.05, 0) // 5% loss
-	require.Less(t, degraded, clean)
-	// R = 93.2 - ie_eff(0.05) ≈ 88.47 → MOS ≈ 4.30
-	require.InDelta(t, 4.30, degraded, 0.02)
+func TestMOSLossMonotonicity(t *testing.T) {
+	for _, codec := range []string{"PCMU", "PCMA", "G.722", "opus", "G.726-32", "G.723", "G.728", "G.729", "other"} {
+		t.Run(codec, func(t *testing.T) {
+			previous := 4.5
+			for percent := range 101 {
+				mos := ComputeMOS(codec, float64(percent)/100, 0)
+				require.GreaterOrEqual(t, mos, 1.0, "loss %d%%", percent)
+				require.LessOrEqual(t, mos, previous, "loss %d%%", percent)
+				previous = mos
+			}
+		})
+	}
+}
+
+func TestMOSJitterBufferThresholds(t *testing.T) {
+	tests := []struct {
+		name     string
+		bufferMs float64
+		compute  func(string, float64, float64) float64
+	}{
+		{"strict", 50, ComputeMOSF1},
+		{"default", 60, ComputeMOS},
+		{"generous", 200, ComputeMOSF2},
+		{"adaptive", 500, ComputeMOSAdaptive},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.InDelta(t, 4.4093, tt.compute("PCMU", 0, tt.bufferMs-1), 0.0001)
+			require.InDelta(t, 4.4093, tt.compute("PCMU", 0, tt.bufferMs), 0.0001)
+			// A 5% buffer overrun adds 5 percentage points of effective loss.
+			require.InDelta(t, 3.1791, tt.compute("PCMU", 0, tt.bufferMs*1.05), 0.0001)
+			require.InDelta(t, 2.3511, tt.compute("PCMU", 0.05, tt.bufferMs*1.05), 0.0001)
+		})
+	}
 }
 
 func TestComputeMOSPCMUHighJitterReducesMOS(t *testing.T) {
 	// jitter 150ms > JB 60ms → discard rate capped at 0.5 → effective loss 0.5
 	mos := ComputeMOS("PCMU", 0, 150)
 	require.Less(t, mos, 3.0, "high jitter must degrade MOS significantly")
-	require.InDelta(t, 2.47, mos, 0.03)
+	require.InDelta(t, 1.1030, mos, 0.0001)
 }
 
 func TestComputeMOSPCMULowJitterNoDiscard(t *testing.T) {
@@ -89,10 +139,8 @@ func TestComputeMOSG723LowerThanG726(t *testing.T) {
 
 func TestComputeMOSHighLossClampsEffLoss(t *testing.T) {
 	// loss=0.6 + jitter-discard=0.5 → effLoss=1.1 → clamped to 1.0
-	// Without clamp: effLoss=1.1 would produce negative R → MOS < 1.0
-	// With clamp: effLoss=1.0 → R = 93.2 - ieEff(1.0) ≈ low but ≥ 1.0
-	mos := ComputeMOS("PCMU", 0.6, 150)
-	require.GreaterOrEqual(t, mos, 1.0, "effLoss>1 must clamp, MOS must not go below 1.0")
+	require.InDelta(t, 1.0023, ComputeMOS("PCMU", 0.6, 150), 0.0001)
+	require.InDelta(t, 1.0023, ComputeMOS("PCMU", 1.1, 0), 0.0001)
 }
 
 func TestComputeRFactorPCMUClean(t *testing.T) {

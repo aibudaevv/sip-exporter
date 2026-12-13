@@ -345,6 +345,7 @@ func startSippContainers(
 		"-p", uacSIP,
 		"-mp", uacMedia,
 		"-m", "1",
+		"-key", "user_agent", "sipp-rtp-uac",
 		"-cid_str", callIDFormat,
 		"-nr",
 		uasIP+":"+uasSIP,

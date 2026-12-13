@@ -2,10 +2,14 @@ package service
 
 import (
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
+
+	"github.com/aibudaevv/sip-exporter/internal/mediatracker"
+	"github.com/aibudaevv/sip-exporter/internal/rtp"
 )
 
 func (m *metrics) rtpCounter(cv *prometheus.CounterVec, carrier, uaType, codec string) float64 {
@@ -198,6 +202,57 @@ func TestRTPOutOfOrder(t *testing.T) {
 	// distinct label set → separate counter
 	m.UpdateRTPOutOfOrder("carrier-b", "cisco", "G.729", "", "")
 	require.InDelta(t, 1.0, m.rtpCounter(m.rtpOutOfOrder, "carrier-b", "cisco", "G.729"), 0.01)
+}
+
+func TestRTPQualityWithFivePercentLoss(t *testing.T) {
+	tracker := mediatracker.NewTracker(30 * time.Second)
+	tracker.Register("10.0.0.1", 5004, mediatracker.MediaLabels{
+		CallID: "loss", Carrier: "carrier-a", UAType: "yealink", SourceCountry: "US", Direction: "inbound",
+	})
+	start := time.Unix(1000, 0)
+	for seq := uint16(1); seq <= 100; seq++ {
+		if seq%20 == 10 {
+			continue // Drop five packets, preserving the 20 ms clock across each gap.
+		}
+		h := rtp.Header{Version: 2, SSRC: 1, PayloadType: 0, SequenceNumber: seq, Timestamp: uint32(seq) * 160}
+		arrival := start.Add(time.Duration(seq) * 20 * time.Millisecond)
+		_, ok := tracker.Observe("10.0.0.2", 5006, "10.0.0.1", 5004, h, arrival)
+		require.True(t, ok)
+	}
+	stats := tracker.Snapshot()
+	require.Len(t, stats, 1)
+	s := stats[0]
+	require.Equal(t, uint64(95), s.PacketsTotal)
+	require.Equal(t, uint64(5), s.PacketsLost)
+	require.Zero(t, s.JitterMs)
+
+	reg := prometheus.NewRegistry()
+	m := newMetricserWithRegistry(reg)
+	m.UpdateRTPMOS(s.Carrier, s.UAType, s.Codec, s.SourceCountry, s.Direction, s.MOS)
+	m.UpdateRTPMOSVariants(s.Carrier, s.UAType, s.Codec, s.SourceCountry, s.Direction, s.MOSF1, s.MOSF2, s.MOSAdaptive)
+	m.UpdateRTPRFactor(s.Carrier, s.UAType, s.Codec, s.SourceCountry, s.Direction, s.RFactor)
+	families, err := reg.Gather()
+	require.NoError(t, err)
+	labels := map[string]string{
+		"carrier": "carrier-a", "ua_type": "yealink", "codec": "PCMU", "source_country": "US", "direction": "inbound",
+	}
+	tests := []struct {
+		name string
+		want float64
+	}{
+		{"sip_exporter_rtp_mos_score", 3.1791},
+		{"sip_exporter_rtp_mos_f1", 3.1791},
+		{"sip_exporter_rtp_mos_f2", 3.1791},
+		{"sip_exporter_rtp_mos_adaptive", 3.1791},
+		{"sip_exporter_rtp_r_factor", 61.5333},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := requireRTPMetric(t, families, tt.name, labels).GetHistogram()
+			require.Equal(t, uint64(1), h.GetSampleCount())
+			require.InDelta(t, tt.want, h.GetSampleSum(), 0.0001)
+		})
+	}
 }
 
 func TestRTPJitterAndMOS(t *testing.T) {

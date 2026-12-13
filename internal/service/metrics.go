@@ -672,7 +672,7 @@ func (m *metrics) initRTPMetrics(reg *prometheus.Registry) {
 	}, rl, reg)
 	m.rtpMOS = newHistogramVecWithRegistry(prometheus.HistogramOpts{
 		Name:    "sip_exporter_rtp_mos_score",
-		Help:    "RTP MOS-LQ score 1.0-4.9 estimated via ITU-T G.107 E-model",
+		Help:    "RTP MOS-LQ score 1.0-4.5 estimated via simplified ITU-T G.107 E-model",
 		Buckets: mosBuckets,
 	}, rl, reg)
 	m.rtpMOSF1 = newHistogramVecWithRegistry(prometheus.HistogramOpts{

@@ -878,10 +878,37 @@ each successfully learned alias and never exposes an observed IP address or port
 It increases when an alias is learned and decreases when its dialog media revision is replaced,
 the call ends, or the dialog expires.
 
-> MOS and R-factor are sampled per stream once per second; the E-model uses G.113 codec Ie/Bpl
-> factors. Unknown codecs get a conservative default (Ie=10). Burst/gap density uses a simplified
-> heuristic inspired by RFC 3611: consecutive loss runs of ≥ 3 packets are classified as burst,
-> shorter runs as gap.
+**How to interpret RTP MOS and R-factor**
+
+The exporter estimates listening quality once per second for each stream. It adds the observed
+loss fraction to the estimated fraction discarded by the jitter buffer. Jitter up to the assumed
+buffer size causes no discard. Above that size, the model uses the relative overrun, capped at 50%.
+The combined fraction is bounded to 0–1 and converted to a percentage (`Ppl`).
+
+The simplified model assumes random loss (`BurstR = 1`). It uses
+[ITU-T G.107 (06/2015)](https://www.itu.int/rec/T-REC-G.107-201506-I/en), equation 7-29,
+to calculate `Ie_eff = Ie + (95 - Ie) × Ppl / (Ppl + Bpl)`. It bounds `R = 93.2 - Ie_eff`
+to 0–100 and the MOS from equation B-4 to 1.0–4.5. Results above 20% loss are extrapolations.
+The separate burst/gap metrics classify runs of at least three losses as bursts and shorter
+runs as gaps. These counts do not affect `BurstR`.
+
+The exporter uses fixed assumptions for codec impairment (`Ie`) and loss robustness (`Bpl`).
+[ITU-T G.113](https://www.itu.int/rec/T-REC-G.113/en), Table I.4, gives values for specific
+packet sizes and receiver packet loss concealment (PLC) methods. A passive sensor cannot
+determine the receiver's PLC method from RTP headers.
+
+| Codec | Ie | Bpl |
+|---|---:|---:|
+| PCMU, PCMA, G.722, opus | 0 | 10 |
+| G.726-32 | 7 | 19 |
+| G.723 | 15 | 19 |
+| G.728, G.729 | 11 | 19 |
+| Other | 10 | 10 |
+
+> **Upgrading from 1.11.3** — The corrected loss calculation can lower all four RTP MOS
+> estimates and the R-factor. With PCMU, 5% loss and zero jitter, MOS falls from 4.30 to 3.18.
+> This crosses the example `RTPMOSLow` threshold of 3.5. Check the upgrade time when comparing
+> historical values or investigating new alerts. Endpoint-reported voice quality is unchanged.
 
 > **Correlation limitation:** RTP first matches an SDP-advertised endpoint by destination,
 > then by source fallback. A destination-correlated packet may learn one source-port alias for
