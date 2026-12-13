@@ -45,21 +45,33 @@ type CodecParams struct {
 
 // codecParams matches SDP encoding names and static RTP names without changing the codec label.
 func codecParams(codec string) CodecParams {
-	switch {
-	case strings.EqualFold(codec, "PCMU"), strings.EqualFold(codec, "PCMA"), strings.EqualFold(codec, "opus"),
-		strings.EqualFold(codec, "G.722"), strings.EqualFold(codec, "G722"):
-		return CodecParams{Ie: ieNone, Bpl: bplLow}
-	case strings.EqualFold(codec, "G.726-32"), strings.EqualFold(codec, "G726-32"):
-		return CodecParams{Ie: ieG726, Bpl: bplHigh}
-	case strings.EqualFold(codec, "G.723"), strings.EqualFold(codec, "G723"),
-		strings.EqualFold(codec, "G.723.1"), strings.EqualFold(codec, "G723.1"):
-		return CodecParams{Ie: ieG723, Bpl: bplHigh}
-	case strings.EqualFold(codec, "G.728"), strings.EqualFold(codec, "G728"),
-		strings.EqualFold(codec, "G.729"), strings.EqualFold(codec, "G729"):
-		return CodecParams{Ie: ieLow, Bpl: bplHigh}
-	default:
-		return CodecParams{Ie: ieDefault, Bpl: bplDefault}
+	unknown := CodecParams{Ie: ieDefault, Bpl: bplDefault}
+	if codec == "" {
+		return unknown
 	}
+	switch codec[0] {
+	case 'G', 'g':
+		// Only the leading letter varies in case. Match the numeric suffix once per stream.
+		switch strings.TrimPrefix(codec[1:], ".") {
+		case "722":
+			return CodecParams{Ie: ieNone, Bpl: bplLow}
+		case "726-32":
+			return CodecParams{Ie: ieG726, Bpl: bplHigh}
+		case "723", "723.1":
+			return CodecParams{Ie: ieG723, Bpl: bplHigh}
+		case "728", "729":
+			return CodecParams{Ie: ieLow, Bpl: bplHigh}
+		}
+	case 'P', 'p':
+		if strings.EqualFold(codec, "PCMU") || strings.EqualFold(codec, "PCMA") {
+			return CodecParams{Ie: ieNone, Bpl: bplLow}
+		}
+	case 'O', 'o':
+		if strings.EqualFold(codec, "opus") {
+			return CodecParams{Ie: ieNone, Bpl: bplLow}
+		}
+	}
+	return unknown
 }
 
 // mosFromR bounds the G.107 B-4 polynomial, which dips below 1 at low positive R.

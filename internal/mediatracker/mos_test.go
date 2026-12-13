@@ -17,15 +17,24 @@ func TestCodecParamsAliases(t *testing.T) {
 		names []string
 		want  CodecParams
 	}{
-		{[]string{"PCMU", "pcmu", "PCMA", "PcMa", "opus", "OPUS", "G.722", "g722"}, CodecParams{Ie: 0, Bpl: 10}},
-		{[]string{"G.726-32", "G726-32", "g.726-32"}, CodecParams{Ie: 7, Bpl: 19}},
-		{[]string{"G.723", "G723", "G.723.1", "g723.1"}, CodecParams{Ie: 15, Bpl: 19}},
-		{[]string{"G.728", "G728", "G.729", "G729", "g.729"}, CodecParams{Ie: 11, Bpl: 19}},
-		{[]string{"other", "G722.1", "G729D", "G726-24", ""}, CodecParams{Ie: 10, Bpl: 10}},
+		{[]string{"PCMU", "pcmu", "PCMA", "PcMa", "pcma", "opus", "OPUS", "oPuS"}, CodecParams{Ie: 0, Bpl: 10}},
+		{[]string{"G.722", "G722", "g.722", "g722"}, CodecParams{Ie: 0, Bpl: 10}},
+		{[]string{"G.726-32", "G726-32", "g.726-32", "g726-32"}, CodecParams{Ie: 7, Bpl: 19}},
+		{[]string{"G.723", "G723", "g.723", "g723"}, CodecParams{Ie: 15, Bpl: 19}},
+		{[]string{"G.723.1", "G723.1", "g.723.1", "g723.1"}, CodecParams{Ie: 15, Bpl: 19}},
+		{[]string{"G.728", "G728", "g.728", "g728", "G.729", "G729", "g.729", "g729"}, CodecParams{Ie: 11, Bpl: 19}},
+		{[]string{"other", "G722.1", "G729D", "G726-24", "G723.10", "G..729"}, CodecParams{Ie: 10, Bpl: 10}},
+		{[]string{"", "G", "g.", "729", "X729", "PCM", "PCMU2", "opus1"}, CodecParams{Ie: 10, Bpl: 10}},
 	}
 	for _, tt := range tests {
 		for _, name := range tt.names {
-			require.Equal(t, tt.want, codecParams(name), "codec %q", name)
+			t.Run(fmt.Sprintf("%q", name), func(t *testing.T) {
+				require.Equal(t, tt.want, codecParams(name))
+				allocs := testing.AllocsPerRun(100, func() {
+					_ = codecParams(name)
+				})
+				require.Zero(t, allocs)
+			})
 		}
 	}
 }
@@ -42,6 +51,10 @@ func TestSnapshotSDPCodecQuality(t *testing.T) {
 		{9, "", "G.722", 71.2769, 3.6563},
 		{9, "G722", "G722", 71.2769, 3.6563},
 		{97, "g.722", "g.722", 71.2769, 3.6563},
+		{8, "PcMa", "PcMa", 71.2769, 3.6563},
+		{4, "g723.1", "g723.1", 67.2909, 3.4675},
+		{99, "g.726-32", "g.726-32", 74.2, 3.7873},
+		{15, "g728", "g728", 70.7455, 3.6318},
 		{18, "G729D", "G729D", 63.5846, 3.2836},
 	}
 	for _, tt := range tests {
