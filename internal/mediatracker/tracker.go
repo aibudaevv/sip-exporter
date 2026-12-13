@@ -599,12 +599,13 @@ func (t *Tracker) Snapshot() []StreamStats {
 		if expected > 0 {
 			lossRate = float64(st.PacketsLost) / float64(expected)
 		}
-		r := ComputeRFactor(st.Codec, lossRate, st.JitterMs)
+		p := codecParams(st.Codec)
+		r := computeRFactorWithJB(p, lossRate, st.JitterMs, jbMsDefault)
 		st.RFactor = r
 		st.MOS = mosFromR(r)
-		st.MOSF1 = ComputeMOSF1(st.Codec, lossRate, st.JitterMs)
-		st.MOSF2 = ComputeMOSF2(st.Codec, lossRate, st.JitterMs)
-		st.MOSAdaptive = ComputeMOSAdaptive(st.Codec, lossRate, st.JitterMs)
+		st.MOSF1 = mosFromR(computeRFactorWithJB(p, lossRate, st.JitterMs, jbMsF1))
+		st.MOSF2 = mosFromR(computeRFactorWithJB(p, lossRate, st.JitterMs, jbMsF2))
+		st.MOSAdaptive = mosFromR(computeRFactorWithJB(p, lossRate, st.JitterMs, jbMsAdapt))
 	}
 	return out
 }

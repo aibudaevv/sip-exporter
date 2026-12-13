@@ -897,12 +897,15 @@ The exporter uses fixed assumptions for codec impairment (`Ie`) and loss robustn
 packet sizes and receiver packet loss concealment (PLC) methods. A passive sensor cannot
 determine the receiver's PLC method from RTP headers.
 
+Profile selection ignores case. The `codec` label retains the original spelling from SDP
+or the static RTP name when no mapping is available.
+
 | Codec | Ie | Bpl |
 |---|---:|---:|
-| PCMU, PCMA, G.722, opus | 0 | 10 |
-| G.726-32 | 7 | 19 |
-| G.723 | 15 | 19 |
-| G.728, G.729 | 11 | 19 |
+| PCMU, PCMA, G.722, G722, opus | 0 | 10 |
+| G.726-32, G726-32 | 7 | 19 |
+| G.723, G723, G.723.1, G723.1 | 15 | 19 |
+| G.728, G728, G.729, G729 | 11 | 19 |
 | Other | 10 | 10 |
 
 > **Upgrading from 1.11.3** — The corrected loss calculation can lower all four RTP MOS

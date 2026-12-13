@@ -1,5 +1,7 @@
 package mediatracker
 
+import "strings"
+
 // E-model (ITU-T G.107) parameters for MOS-LQ estimation.
 // Simplified for passive monitoring: R = R0 - Ie_eff, where Ie_eff accounts for
 // codec impairment and packet loss (incl. jitter-induced discard). No echo/noise/RTT.
@@ -41,16 +43,19 @@ type CodecParams struct {
 	Bpl float64 // packet-loss robustness factor
 }
 
-// codecParams returns the E-model parameters for a codec named by rtp.CodecName.
+// codecParams matches SDP encoding names and static RTP names without changing the codec label.
 func codecParams(codec string) CodecParams {
-	switch codec {
-	case "PCMU", "PCMA", "G.722", "opus":
+	switch {
+	case strings.EqualFold(codec, "PCMU"), strings.EqualFold(codec, "PCMA"), strings.EqualFold(codec, "opus"),
+		strings.EqualFold(codec, "G.722"), strings.EqualFold(codec, "G722"):
 		return CodecParams{Ie: ieNone, Bpl: bplLow}
-	case "G.726-32":
+	case strings.EqualFold(codec, "G.726-32"), strings.EqualFold(codec, "G726-32"):
 		return CodecParams{Ie: ieG726, Bpl: bplHigh}
-	case "G.723":
+	case strings.EqualFold(codec, "G.723"), strings.EqualFold(codec, "G723"),
+		strings.EqualFold(codec, "G.723.1"), strings.EqualFold(codec, "G723.1"):
 		return CodecParams{Ie: ieG723, Bpl: bplHigh}
-	case "G.728", "G.729":
+	case strings.EqualFold(codec, "G.728"), strings.EqualFold(codec, "G728"),
+		strings.EqualFold(codec, "G.729"), strings.EqualFold(codec, "G729"):
 		return CodecParams{Ie: ieLow, Bpl: bplHigh}
 	default:
 		return CodecParams{Ie: ieDefault, Bpl: bplDefault}
@@ -94,8 +99,7 @@ func jitterDiscardRate(jitterMs, jbMs float64) float64 {
 
 // computeRFactorWithJB estimates the E-model R-factor with a specific jitter-buffer
 // assumption (jbMs). R ∈ [0, 100].
-func computeRFactorWithJB(codec string, lossRate, jitterMs, jbMs float64) float64 {
-	p := codecParams(codec)
+func computeRFactorWithJB(p CodecParams, lossRate, jitterMs, jbMs float64) float64 {
 	effLoss := lossRate + jitterDiscardRate(jitterMs, jbMs)
 	if effLoss > 1 {
 		effLoss = 1
@@ -114,7 +118,7 @@ func computeRFactorWithJB(codec string, lossRate, jitterMs, jbMs float64) float6
 // ComputeRFactor estimates the E-model R-factor (ITU-T G.107) from codec,
 // measured loss rate (fraction 0..1) and jitter (ms). R ∈ [0, 100].
 func ComputeRFactor(codec string, lossRate, jitterMs float64) float64 {
-	return computeRFactorWithJB(codec, lossRate, jitterMs, jbMsDefault)
+	return computeRFactorWithJB(codecParams(codec), lossRate, jitterMs, jbMsDefault)
 }
 
 // ComputeMOS estimates MOS-LQ from codec, measured loss rate (fraction) and jitter (ms).
@@ -124,15 +128,15 @@ func ComputeMOS(codec string, lossRate, jitterMs float64) float64 {
 
 // ComputeMOSF1 estimates MOS-LQ with a strict jitter buffer (jbMs=50ms).
 func ComputeMOSF1(codec string, lossRate, jitterMs float64) float64 {
-	return mosFromR(computeRFactorWithJB(codec, lossRate, jitterMs, jbMsF1))
+	return mosFromR(computeRFactorWithJB(codecParams(codec), lossRate, jitterMs, jbMsF1))
 }
 
 // ComputeMOSF2 estimates MOS-LQ with a generous jitter buffer (jbMs=200ms).
 func ComputeMOSF2(codec string, lossRate, jitterMs float64) float64 {
-	return mosFromR(computeRFactorWithJB(codec, lossRate, jitterMs, jbMsF2))
+	return mosFromR(computeRFactorWithJB(codecParams(codec), lossRate, jitterMs, jbMsF2))
 }
 
 // ComputeMOSAdaptive estimates MOS-LQ with an adaptive jitter buffer (jbMs=500ms).
 func ComputeMOSAdaptive(codec string, lossRate, jitterMs float64) float64 {
-	return mosFromR(computeRFactorWithJB(codec, lossRate, jitterMs, jbMsAdapt))
+	return mosFromR(computeRFactorWithJB(codecParams(codec), lossRate, jitterMs, jbMsAdapt))
 }

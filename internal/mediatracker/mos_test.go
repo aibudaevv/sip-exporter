@@ -1,11 +1,85 @@
 package mediatracker
 
 import (
+	"fmt"
 	"math"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/aibudaevv/sip-exporter/internal/rtp"
+	"github.com/aibudaevv/sip-exporter/internal/sdp"
 )
+
+func TestCodecParamsAliases(t *testing.T) {
+	tests := []struct {
+		names []string
+		want  CodecParams
+	}{
+		{[]string{"PCMU", "pcmu", "PCMA", "PcMa", "opus", "OPUS", "G.722", "g722"}, CodecParams{Ie: 0, Bpl: 10}},
+		{[]string{"G.726-32", "G726-32", "g.726-32"}, CodecParams{Ie: 7, Bpl: 19}},
+		{[]string{"G.723", "G723", "G.723.1", "g723.1"}, CodecParams{Ie: 15, Bpl: 19}},
+		{[]string{"G.728", "G728", "G.729", "G729", "g.729"}, CodecParams{Ie: 11, Bpl: 19}},
+		{[]string{"other", "G722.1", "G729D", "G726-24", ""}, CodecParams{Ie: 10, Bpl: 10}},
+	}
+	for _, tt := range tests {
+		for _, name := range tt.names {
+			require.Equal(t, tt.want, codecParams(name), "codec %q", name)
+		}
+	}
+}
+
+func TestSnapshotSDPCodecQuality(t *testing.T) {
+	tests := []struct {
+		pt             uint8
+		rtpmap, label  string
+		wantR, wantMOS float64
+	}{
+		{18, "", "G.729", 70.7455, 3.6318},
+		{18, "G729", "G729", 70.7455, 3.6318},
+		{96, "g729", "g729", 70.7455, 3.6318},
+		{9, "", "G.722", 71.2769, 3.6563},
+		{9, "G722", "G722", 71.2769, 3.6563},
+		{97, "g.722", "g.722", 71.2769, 3.6563},
+		{18, "G729D", "G729D", 63.5846, 3.2836},
+	}
+	for _, tt := range tests {
+		t.Run(fmt.Sprintf("PT%d_%s", tt.pt, tt.label), func(t *testing.T) {
+			body := fmt.Sprintf("v=0\r\nc=IN IP4 10.0.0.1\r\nm=audio 5004 RTP/AVP %d\r\n", tt.pt)
+			if tt.rtpmap != "" {
+				body += fmt.Sprintf("a=rtpmap:%d %s/8000\r\n", tt.pt, tt.rtpmap)
+			}
+			media := sdp.Parse([]byte(body))
+			require.Len(t, media, 1)
+			m := media[0]
+			tr := NewTracker(30 * time.Second)
+			tr.Register(m.IP, m.Port, MediaLabels{CallID: "test", SDPCodecs: m.Codecs, ClockRates: m.ClockRates})
+			start := time.Unix(1000, 0)
+			for seq := uint16(1); seq <= 100; seq++ {
+				if seq%30 == 0 {
+					continue // 3% loss, preserving the 20 ms clock across gaps.
+				}
+				h := rtp.Header{
+					Version: 2, SSRC: 1, PayloadType: tt.pt, SequenceNumber: seq, Timestamp: uint32(seq) * 160,
+				}
+				arrival := start.Add(time.Duration(seq) * 20 * time.Millisecond)
+				_, ok := tr.Observe("10.0.0.2", 5006, m.IP, m.Port, h, arrival)
+				require.True(t, ok)
+			}
+			stats := tr.Snapshot()
+			require.Len(t, stats, 1)
+			s := stats[0]
+			require.Equal(t, tt.label, s.Codec)
+			require.Equal(t, uint64(3), s.PacketsLost)
+			require.Zero(t, s.JitterMs)
+			require.InDelta(t, tt.wantR, s.RFactor, 0.0001)
+			for _, mos := range []float64{s.MOS, s.MOSF1, s.MOSF2, s.MOSAdaptive} {
+				require.InDelta(t, tt.wantMOS, mos, 0.0001)
+			}
+		})
+	}
+}
 
 func TestMOSFromR(t *testing.T) {
 	require.InDelta(t, 1.0, mosFromR(-10), 0.0001) // R<0 → 1.0
