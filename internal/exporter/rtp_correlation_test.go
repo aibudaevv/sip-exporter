@@ -1,6 +1,7 @@
 package exporter
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"net"
@@ -1134,6 +1135,7 @@ func TestIsRTCPPayload(t *testing.T) {
 func TestRTPMediaLegCache(t *testing.T) {
 	m := &mockMetricser{}
 	e := newFasTestExporter(m, time.Hour)
+	e.observeInviteTransaction(dto.Packet{CallID: []byte("call"), From: dto.From{Tag: []byte("from-tag")}}, false)
 	e.storeInviteSDP("call", "", []byte(fasSdpOffer), "from-tag")
 	require.NoError(t, e.handleInvite200OK("a", "", "", "inbound", fasInvite200OK("call", fasSdpNormal), false))
 	a, b := net.IPv4(10, 0, 0, 2), net.IPv4(10, 0, 0, 1)
@@ -1489,6 +1491,85 @@ func TestRTPInactiveFAS(t *testing.T) {
 	}
 }
 
+func TestRTPMidDialogStart(t *testing.T) {
+	for _, tt := range []struct {
+		name, tag string
+		noOffer   bool
+	}{
+		{"with offer", ";tag=to-tag", false},
+		{"without offer", ";tag=to-tag", true},
+		{"spaced tag", "; tag = to-tag", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			e := newFasTestExporter(&mockMetricser{}, time.Hour)
+			for _, cseq := range []string{"8", "9"} {
+				offer := inviteSDPMessage("call", cseq, "to-tag", mediaSDP("10.0.0.1", 5004))
+				if tt.noOffer && cseq == "8" {
+					offer = append(inviteMessage("call", cseq, "to-tag"), '\r', '\n')
+				}
+				if cseq == "8" {
+					offer = bytes.Replace(offer, []byte(";tag=to-tag"), []byte(tt.tag), 1)
+				}
+				require.NoError(t, e.handleMessage("c", "", offer))
+				answer := inviteSDPResponse("call", cseq, mediaSDP("10.0.0.2", 5006))
+				require.NoError(t, e.handleMessage("c", "", answer))
+				require.Equal(t, 1, e.services.dialoger.Size())
+				_, err := e.handleRTP(net.IPv4(10, 0, 0, 1), 5004, net.IPv4(10, 0, 0, 2), 5006, makeRTPPayload(3))
+				require.NoError(t, err)
+				streams := e.mediaTracker.Snapshot()
+				require.Len(t, streams, 1)
+				require.Zero(t, streams[0].Leg, cseq)
+			}
+			result, _ := e.unregisterMedia("call", true)
+			require.True(t, result.RTPObserved)
+			require.Zero(t, result.ExpectedLegs)
+			require.Zero(t, result.ObservedLegs)
+		})
+	}
+}
+
+type legOutcomeMetrics struct {
+	mockMetricser
+
+	missing []string
+}
+
+func (m *legOutcomeMetrics) RTPLegOutcome(_, _, _, _, leg string, observed bool) {
+	if !observed {
+		m.missing = append(m.missing, leg)
+	}
+}
+
+func TestRTPForkBye(t *testing.T) {
+	m := &legOutcomeMetrics{}
+	e := newFasTestExporter(&m.mockMetricser, time.Hour)
+	e.services.metricser = m
+	send := func(msg []byte) {
+		t.Helper()
+		require.NoError(t, e.handleMessage("c", "", msg))
+	}
+	send(inviteSDPMessage("call", "1", "", mediaSDP("10.0.0.1", 5004)))
+	send(inviteSDPResponse("call", "1", mediaSDP("10.0.0.2", 5006)))
+	other := inviteSDPResponse("call", "1", mediaSDP("10.0.0.3", 5008))
+	send(bytes.ReplaceAll(other, []byte("tag=to-tag"), []byte("tag=other")))
+	send(makeBye200OK("call", "from-tag", "other"))
+	require.Equal(t, 1, e.services.dialoger.Size())
+	requireEndpoint(t, e, "10.0.0.2", 5006, true)
+	requireEndpoint(t, e, "10.0.0.3", 5008, false)
+	require.Equal(t, 1, e.fasTracker.Size())
+	require.Empty(t, m.missing)
+	require.NotContains(t, e.closedInviteCalls, "call")
+
+	for range 2 {
+		send(makeBye200OK("call", "from-tag", "to-tag"))
+		require.Zero(t, e.services.dialoger.Size())
+		requireEndpoint(t, e, "10.0.0.2", 5006, false)
+		require.Zero(t, e.fasTracker.Size())
+		require.ElementsMatch(t, []string{"caller_to_callee", "callee_to_caller"}, m.missing)
+		require.Contains(t, e.closedInviteCalls, "call")
+	}
+}
+
 func TestRTPReinviteDirection(t *testing.T) {
 	const (
 		fwd = mediatracker.CallerToCallee
@@ -1510,6 +1591,7 @@ func TestRTPReinviteDirection(t *testing.T) {
 			e := newFasTestExporter(&mockMetricser{}, time.Hour)
 			e.storeInviteSDP("call", "", []byte(fasSdpOffer), "from-tag")
 			initial := fasInvite200OK("call", fasSdpNormal+tt.initial)
+			e.observeInviteTransaction(dto.Packet{CallID: initial.CallID, From: initial.From}, false)
 			require.NoError(t, e.handleInvite200OK("a", "", "", "inbound", initial, false))
 			offer, answer := fasSdpOffer, fasSdpNormal
 			if tt.swap {

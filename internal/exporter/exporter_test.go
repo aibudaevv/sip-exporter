@@ -362,6 +362,7 @@ func (m *mockMetricser) RTPAliasReleased(carrier, direction string) {
 	m.rtpAliasCarrier = carrier
 	m.rtpAliasDirection = direction
 }
+func (m *mockMetricser) InitRTPLegOutcomes(string, string, string, string, string)  {}
 func (m *mockMetricser) RTPLegOutcome(string, string, string, string, string, bool) {}
 func (m *mockMetricser) OneWayCall(string, string, string, string)                  { m.oneWayCalls++ }
 func (m *mockMetricser) MissingRTP(string, string, string, string)                  { m.missingRTPCalls++ }
@@ -430,6 +431,7 @@ func (m *mockDialoger) Delete(dialogID string) service.CleanupResult {
 		if args, ok := m.created[dialogID]; ok {
 			delete(m.created, dialogID)
 			return service.CleanupResult{
+				CallID:   args.params.CallID,
 				Duration: 100 * time.Millisecond,
 				Carrier:  args.carrier, DestinationCountry: args.destinationCountry,
 			}
@@ -481,7 +483,7 @@ func createActiveTestDialog(t *testing.T, dialoger service.Dialoger) {
 	const callID = "call-1"
 	dialogID, err := normalizeDialogID([]byte(callID), []byte("from-tag"), []byte("to-tag"))
 	require.NoError(t, err)
-	dialoger.Create(service.DialogParams{DialogID: dialogID})
+	dialoger.Create(service.DialogParams{DialogID: dialogID, CallID: callID})
 }
 
 // ==================== normalizeDialogID tests ====================
@@ -706,12 +708,12 @@ func TestClosedInviteTransactionRejectsRetransmittedRequest(t *testing.T) {
 		ResponseStatus: []byte("200"),
 	}
 
-	e.observeInviteTransaction("call-1", "1", false, "from-tag")
+	e.observeInviteTransaction(response, false)
 	_, _, process := e.classifyInviteResponse(response)
 	require.True(t, process)
 	e.closeInviteTransactions("call-1")
 
-	e.observeInviteTransaction("call-1", "1", false, "from-tag")
+	e.observeInviteTransaction(response, false)
 	isInvite, isReinvite, process := e.classifyInviteResponse(response)
 	require.False(t, isInvite)
 	require.False(t, isReinvite)
@@ -753,11 +755,11 @@ func TestClosedInviteTransactionGenerations(t *testing.T) {
 	}{
 		{name: "new from tag", setup: func(e *exporter) {
 			e.closeInviteTransactions("call-1")
-			e.observeInviteTransaction("call-1", "1", false, "new")
+			e.observeInviteTransaction(newResponse("1", "new"), false)
 		}, packet: newResponse("1", "new"), want: true},
 		{name: "new cseq", setup: func(e *exporter) {
 			e.closeInviteTransactions("call-1")
-			e.observeInviteTransaction("call-1", "2", false, "old")
+			e.observeInviteTransaction(newResponse("2", "old"), false)
 		}, packet: newResponse("2", "old"), want: true},
 		{
 			name:   "unknown closed transaction",
@@ -1470,6 +1472,10 @@ func TestSIPPacketParseCaseInsensitiveTag(t *testing.T) {
 		{name: "uppercase TAG", tag: ";TAG=abc"},
 		{name: "mixed-case Tag", tag: ";Tag=abc"},
 		{name: "mixed-case tAg", tag: ";tAg=abc"},
+		{name: "space after semicolon", tag: "; tag=abc"},
+		{name: "space before equals", tag: ";tag =abc"},
+		{name: "space after equals", tag: ";tag= abc"},
+		{name: "tabs and other params", tag: ";other=x;\tTag\t=\tabc\t;more=y"},
 	}
 
 	for _, tt := range tests {
@@ -5206,6 +5212,7 @@ func (m *carrierTrackingMetricser) UpdateRTPLossDistribution(string, string, str
 func (m *carrierTrackingMetricser) UpdateRTPActiveStreams(_ []service.LabeledCount)            {}
 func (m *carrierTrackingMetricser) RTPAliasLearned(string, string, string)                     {}
 func (m *carrierTrackingMetricser) RTPAliasReleased(string, string)                            {}
+func (m *carrierTrackingMetricser) InitRTPLegOutcomes(string, string, string, string, string)  {}
 func (m *carrierTrackingMetricser) RTPLegOutcome(string, string, string, string, string, bool) {}
 func (m *carrierTrackingMetricser) OneWayCall(string, string, string, string)                  {}
 func (m *carrierTrackingMetricser) MissingRTP(string, string, string, string)                  {}

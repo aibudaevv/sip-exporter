@@ -109,6 +109,26 @@ func TestRTPNegotiatedDirection(t *testing.T) {
 					require.Greater(t, getMetricByLabel(t, endpoint, reinvites, labelCarrier, labelUAType), before)
 				}
 			}
+			const outcomes = "sip_exporter_rtp_leg_outcomes_total"
+			labels := []string{labelCarrier, labelUAType, "source_country=\"unknown\"", "direction=\"inbound\""}
+			var before, after []metricExpectation
+			for leg, outcome := range map[string]string{"caller_to_callee": tt.forward, "callee_to_caller": tt.backward} {
+				// A zero series persists when a re-INVITE puts this leg on hold.
+				if outcome == "" && len(tt.revisions) == 1 {
+					continue
+				}
+				for _, result := range []string{"observed", "missing"} {
+					filter := append([]string{`media_leg="` + leg + `"`, `result="` + result + `"`}, labels...)
+					sample := metricExpectation{outcomes, 0, filter}
+					before = append(before, sample)
+					if result == outcome {
+						sample.want = 1
+					}
+					after = append(after, sample)
+				}
+			}
+			waitForMetrics(t, endpoint, before...)
+			require.Len(t, readMetricSamples(t, endpoint, outcomes), len(before))
 			if tt.reverse {
 				a, b = b, a
 			}
@@ -125,23 +145,13 @@ func TestRTPNegotiatedDirection(t *testing.T) {
 			}
 			d.end()
 			marker()
-			labels := []string{labelCarrier, labelUAType, "source_country=\"unknown\"", "direction=\"inbound\""}
 			const completed = "sip_exporter_sdc_total"
-			waitForMetrics(t, endpoint, metricExpectation{completed, 1, labels})
+			waitForMetrics(t, endpoint, append(after, metricExpectation{completed, 1, labels})...)
+			require.Len(t, readMetricSamples(t, endpoint, outcomes), len(after))
 			require.False(t, metricLineExists(t, endpoint, "sip_exporter_sessions_missing_rtp_total"))
 			if tt.wantPackets == 0 {
 				requireRTPPacketCount(t, endpoint, 0)
 			}
-			const outcomes = "sip_exporter_rtp_leg_outcomes_total"
-			expected := 0
-			for leg, result := range map[string]string{"caller_to_callee": tt.forward, "callee_to_caller": tt.backward} {
-				if result != "" {
-					expected++
-					filter := append([]string{`media_leg="` + leg + `"`, `result="` + result + `"`}, labels...)
-					waitForMetrics(t, endpoint, metricExpectation{outcomes, 1, filter})
-				}
-			}
-			require.Len(t, readMetricSamples(t, endpoint, outcomes), expected)
 			const oneWay = "sip_exporter_rtp_oneway_calls_total"
 			if tt.wantOneWay == 0 {
 				require.False(t, metricLineExists(t, endpoint, oneWay))

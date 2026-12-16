@@ -248,7 +248,8 @@ func (t *Tracker) SetTTL(ttl time.Duration) {
 	t.ttl = ttl
 }
 
-func (labels MediaLabels) expectedLeg() MediaLeg {
+// ExpectedLeg returns the direction expected at this receiver, or zero for a sender or unknown leg.
+func (labels MediaLabels) ExpectedLeg() MediaLeg {
 	if labels.Role == RoleSender {
 		return 0
 	}
@@ -290,7 +291,7 @@ func (t *Tracker) Register(ip string, port uint16, labels MediaLabels) RegisterR
 	}
 	_, owned := t.callMedia[labels.CallID][key]
 	t.callMedia[labels.CallID][key] = labels
-	t.callRTP[labels.CallID].expected |= labels.expectedLeg()
+	t.callRTP[labels.CallID].expected |= labels.ExpectedLeg()
 	if !owned {
 		owners := t.mediaOwners[key]
 		if len(owners) == 1 {
@@ -432,9 +433,6 @@ func (t *Tracker) markSharedSource(src, dst binaryEndpointKey) {
 		return
 	}
 	labels := t.callMedia[callID][dst]
-	if labels.ReceiveLeg != 0 {
-		t.callRTP[callID].ambiguousLegs = true
-	}
 	if labels.Role != RoleUnknown {
 		t.callRTP[callID].evidence |= ambiguousRTP
 	}
@@ -685,8 +683,14 @@ func (t *Tracker) observe(
 		t.dialogRTPObserved[labels.CallID] = true
 	}
 
-	if entry.revision.shared != 0 && matchedBy == matchedByDst && len(t.mediaOwners[dst]) > 1 {
-		t.markSharedSource(src, dst)
+	if entry.revision.shared != 0 && len(t.mediaOwners[ep]) > 1 {
+		// Keep the ambiguity even after the other owners leave.
+		for _, owner := range t.mediaOwners[ep] {
+			t.callRTP[owner].ambiguousLegs = true
+		}
+		if matchedBy == matchedByDst {
+			t.markSharedSource(src, dst)
+		}
 	}
 	if entry.labels.CallID != labels.CallID {
 		entry.leg = 0

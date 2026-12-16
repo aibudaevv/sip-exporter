@@ -238,6 +238,7 @@ type (
 		UpdateRTPActiveStreams(counts []LabeledCount)
 		RTPAliasLearned(carrier, direction, mismatchType string)
 		RTPAliasReleased(carrier, direction string)
+		InitRTPLegOutcomes(carrier, uaType, sourceCountry, direction, leg string)
 		RTPLegOutcome(carrier, uaType, sourceCountry, direction, leg string, observed bool)
 		OneWayCall(carrier, uaType, sourceCountry, direction string)
 		MissingRTP(carrier, uaType, sourceCountry, direction string)
@@ -1235,6 +1236,8 @@ func (m *metrics) UpdateVQReport(carrier, uaType, sourceCountry, direction strin
 }
 
 func (m *metrics) BindRTPMetrics(carrier, uaType, codec, sourceCountry, direction, leg string) RTPMetricser {
+	// Give rate() a baseline before the first sequence gap.
+	m.rtpLost.WithLabelValues(carrier, uaType, codec, sourceCountry, direction, leg)
 	return &boundRTPMetrics{
 		packets: m.rtpPackets.WithLabelValues(carrier, uaType, codec, sourceCountry, direction, leg),
 		pdv:     m.rtpPDV.WithLabelValues(carrier, uaType, codec, sourceCountry, direction),
@@ -1357,6 +1360,11 @@ func (m *metrics) RTPAliasLearned(carrier, direction, mismatchType string) {
 
 func (m *metrics) RTPAliasReleased(carrier, direction string) {
 	m.rtpAliasActive.WithLabelValues(carrier, direction).Dec()
+}
+
+func (m *metrics) InitRTPLegOutcomes(carrier, uaType, sourceCountry, direction, leg string) {
+	m.rtpLegOutcomes.WithLabelValues(carrier, uaType, sourceCountry, direction, leg, "observed")
+	m.rtpLegOutcomes.WithLabelValues(carrier, uaType, sourceCountry, direction, leg, "missing")
 }
 
 func (m *metrics) RTPLegOutcome(carrier, uaType, sourceCountry, direction, leg string, observed bool) {

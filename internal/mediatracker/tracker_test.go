@@ -1398,6 +1398,34 @@ func TestDirectionSourceAndDestinationSameStream(t *testing.T) {
 	require.Equal(t, RTPDialogResult{MediaExpected: true, RTPObserved: true}, got)
 }
 
+func TestDirectionSharedOwners(t *testing.T) {
+	for _, tt := range []struct {
+		name, src, dst, first, last string
+	}{
+		{"destination first A", "10.0.0.3", "10.0.0.2", "A", "B"},
+		{"destination first B", "10.0.0.3", "10.0.0.2", "B", "A"},
+		{"source first A", "10.0.0.2", "10.0.0.3", "A", "B"},
+		{"source first B", "10.0.0.2", "10.0.0.3", "B", "A"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tr := NewTracker(time.Second)
+			for i, id := range []string{"A", "B"} {
+				tr.Register("10.0.0.1", uint16(5000+2*i), MediaLabels{CallID: id, ReceiveLeg: CalleeToCaller})
+				tr.Register("10.0.0.2", 6000, MediaLabels{CallID: id, ReceiveLeg: CallerToCallee})
+			}
+			packet, ok := tr.Observe(tt.src, 6000, tt.dst, 6000, newHeader(1, 160), time.Unix(1, 0))
+			require.True(t, ok)
+			require.Zero(t, packet.Leg)
+			for _, id := range []string{tt.first, tt.last} {
+				got, _ := tr.Unregister(id)
+				require.True(t, got.MediaExpected)
+				require.Zero(t, got.ExpectedLegs, id)
+				require.Zero(t, got.ObservedLegs, id)
+			}
+		})
+	}
+}
+
 func TestDirectionTemporarySharing(t *testing.T) {
 	const a, b = "10.0.0.1", "10.0.0.2"
 	tests := []struct {
@@ -1417,8 +1445,8 @@ func TestDirectionTemporarySharing(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			tr := NewTracker(time.Second)
 			register := func() {
-				tr.Register(a, 4000, MediaLabels{CallID: "call", Role: RoleSender})
-				tr.Register(b, 5000, MediaLabels{CallID: "call", Role: RoleReceiver})
+				tr.Register(a, 4000, MediaLabels{CallID: "call", Role: RoleSender, ReceiveLeg: CalleeToCaller})
+				tr.Register(b, 5000, MediaLabels{CallID: "call", Role: RoleReceiver, ReceiveLeg: CallerToCallee})
 			}
 			start := time.Unix(1000, 0)
 			observe := func(seq uint16, ssrc uint32) {
@@ -1447,7 +1475,11 @@ func TestDirectionTemporarySharing(t *testing.T) {
 				observe(4, 1)
 			}
 			got, _ := tr.Unregister("call")
-			require.Equal(t, RTPDialogResult{MediaExpected: true, RTPObserved: true, OneWay: tt.wantOneWay}, got)
+			want := RTPDialogResult{MediaExpected: true, RTPObserved: true, OneWay: tt.wantOneWay}
+			if tt.renew || (tt.ssrc == 0 && !tt.keep) {
+				want.ExpectedLegs, want.ObservedLegs = CallerToCallee, CallerToCallee
+			}
+			require.Equal(t, want, got)
 		})
 	}
 }
@@ -1548,8 +1580,8 @@ func TestDirectionSharedStreamOwnership(t *testing.T) {
 func TestConcurrentNegotiatedRTP(t *testing.T) {
 	tr := NewTracker(time.Second)
 	register := func() {
-		tr.Register("10.0.0.1", 4000, MediaLabels{CallID: "call", Role: RoleSender})
-		tr.Register("10.0.0.2", 5000, MediaLabels{CallID: "call", Role: RoleReceiver})
+		tr.Register("10.0.0.1", 4000, MediaLabels{CallID: "call", Role: RoleSender, ReceiveLeg: CalleeToCaller})
+		tr.Register("10.0.0.2", 5000, MediaLabels{CallID: "call", Role: RoleReceiver, ReceiveLeg: CallerToCallee})
 	}
 	register()
 	var wg sync.WaitGroup
@@ -1581,7 +1613,8 @@ func TestConcurrentNegotiatedRTP(t *testing.T) {
 	_, ok := tr.Observe("10.0.0.1", 4000, "10.0.0.2", 5000, newHeader(1, 160), time.Unix(2, 0))
 	require.True(t, ok)
 	got, _ := tr.Unregister("call")
-	require.Equal(t, RTPDialogResult{MediaExpected: true, RTPObserved: true}, got)
+	require.Equal(t, RTPDialogResult{MediaExpected: true, RTPObserved: true,
+		ExpectedLegs: CallerToCallee, ObservedLegs: CallerToCallee}, got)
 	require.Empty(t, tr.Snapshot())
 	require.Empty(t, tr.OwnedEndpoints("call"))
 }

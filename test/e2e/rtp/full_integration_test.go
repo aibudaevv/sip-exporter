@@ -55,8 +55,8 @@ func TestRTPBothDirections(t *testing.T) {
 	waitForMetrics(t, endpoint,
 		metricExpectation{packets, float64(len(rtpSeqs)), []string{pcmaFilter, forward}},
 		metricExpectation{packets, float64(len(rtpSeqs) + 1), []string{pcmaFilter, reverse}},
-		metricExpectation{lost, 1, []string{pcmaFilter, reverse}})
-	require.False(t, metricLineExists(t, endpoint, lost, forward))
+		metricExpectation{lost, 1, []string{pcmaFilter, reverse}},
+		metricExpectation{lost, 0, []string{pcmaFilter, forward}})
 	wait()
 	for _, leg := range []string{forward, reverse} {
 		for _, name := range []string{"sip_exporter_rtp_jitter_milliseconds_count", "sip_exporter_rtp_mos_score_count"} {
@@ -155,9 +155,9 @@ func TestRTPFullIntegrationMetricsVerified(t *testing.T) {
 
 	// No spurious loss on clean G.711a. Check after the complete RTP injection
 	// window so a late sequence gap cannot be missed.
-	require.False(t,
-		metricWithLabelsExists(t, endpoint, "sip_exporter_rtp_packets_lost_total", rtpLabels...),
-		"no RTP loss should be detected on clean G.711a")
+	const lost = "sip_exporter_rtp_packets_lost_total"
+	require.True(t, metricWithLabelsExists(t, endpoint, lost, rtpLabels...))
+	require.Zero(t, getMetricByLabel(t, endpoint, lost, rtpLabels...))
 
 	// --- SIP regression: signalling metrics correct with RTP capture ON ---
 	sipLabels := []string{labelCarrier, labelUAType}

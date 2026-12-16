@@ -871,7 +871,8 @@ these roles. Mapping them to subscriber and carrier depends on the network topol
 
 A destination match identifies the receiver. A source-only match identifies the sender.
 A learned alias inherits its SDP endpoint's role. Ambiguous SDP, shared endpoints and
-conflicting directions on one stream yield `unknown`. Previously exported samples remain unchanged.
+conflicting directions on one stream yield `unknown`. If capture starts mid-dialog, the
+original caller remains unknown even after a re-INVITE. Previously exported samples remain unchanged.
 
 `sip_exporter_rtp_leg_outcomes_total{carrier,ua_type,source_country,direction,media_leg,result}` *(counter)*
 counts each expected direction once at BYE 200 OK or dialog expiry. A direction has
@@ -880,6 +881,11 @@ revision, even if the stream has since expired. Otherwise the result is `missing
 A bidirectional call with no RTP contributes two missing outcomes. Negotiated one-way
 audio contributes only its expected direction. Inactive, rejected and ambiguous revisions
 do not contribute. RTP presence alone does not establish that speech was audible.
+
+The exporter initializes both outcome counters at zero for each expected direction during
+SDP negotiation and the loss counter when the first RTP packet arrives. Renegotiation
+preserves existing series and their values. If an event occurs before Prometheus first
+scrapes that series, `rate()` cannot include that initial increment.
 
 The **RTP Quality by Media Direction** table shows packet loss, p95 jitter, mean MOS and
 the percentage of `observed` outcomes per direction over the query window. Without completed

@@ -353,3 +353,23 @@ tests:
             value: 4
           - labels: '{indicator="Jitter p95 (ms)",media_leg="callee_to_caller"}'
             value: 95
+
+  - name: first loss and missing RTP after zero samples
+    interval: 30s
+    input_series:
+      - series: 'sip_exporter_rtp_packets_total{media_leg="caller_to_callee"}'
+        values: '0+90x10'
+      - series: 'sip_exporter_rtp_packets_lost_total{media_leg="caller_to_callee"}'
+        values: '0 0 0 0 0 100 100 100 100 100 100'
+      - series: 'sip_exporter_rtp_leg_outcomes_total{media_leg="caller_to_callee",result="observed"}'
+        values: '0+1x10'
+      - series: 'sip_exporter_rtp_leg_outcomes_total{media_leg="caller_to_callee",result="missing"}'
+        values: '0 0 0 0 0 10 10 10 10 10 10'
+    promql_expr_test:
+      - expr: doc:rtp-media-legs
+        eval_time: 5m
+        exp_samples:
+          - labels: '{indicator="Packet loss (%)",media_leg="caller_to_callee"}'
+            value: 10
+          - labels: '{indicator="RTP presence (%)",media_leg="caller_to_callee"}'
+            value: 50

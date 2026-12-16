@@ -143,10 +143,11 @@ func TestRTPMetricserRepeatedBindReusesExistingFamilies(t *testing.T) {
 	labels := [5]string{"carrier-a", "yealink", "PCMU", "US", "inbound"}
 	m.UpdateRTPPackets(labels[0], labels[1], labels[2], labels[3], labels[4], "unknown")
 	m.UpdateRTPPDV(labels[0], labels[1], labels[2], labels[3], labels[4], 10)
+	first := m.BindRTPMetrics(labels[0], labels[1], labels[2], labels[3], labels[4], "unknown")
 	before, err := reg.Gather()
 	require.NoError(t, err)
 
-	first := m.BindRTPMetrics(labels[0], labels[1], labels[2], labels[3], labels[4], "unknown")
+	m.UpdateRTPLoss(labels[0], labels[1], labels[2], labels[3], labels[4], "unknown", 3)
 	second := m.BindRTPMetrics(labels[0], labels[1], labels[2], labels[3], labels[4], "unknown")
 	first.UpdateRTPPackets()
 	first.UpdateRTPPDV(20)
@@ -161,6 +162,9 @@ func TestRTPMetricserRepeatedBindReusesExistingFamilies(t *testing.T) {
 		"source_country": labels[3], "direction": labels[4],
 	}
 	wantLabels["media_leg"] = "unknown"
+	const lost = "sip_exporter_rtp_packets_lost_total"
+	require.Zero(t, requireRTPMetric(t, before, lost, wantLabels).GetCounter().GetValue())
+	require.InDelta(t, 3.0, requireRTPMetric(t, after, lost, wantLabels).GetCounter().GetValue(), 0.001)
 	counter := requireRTPMetric(t, after, "sip_exporter_rtp_packets_total", wantLabels)
 	delete(wantLabels, "media_leg")
 	require.InDelta(t, 3.0, counter.GetCounter().GetValue(), 0.001)
@@ -172,17 +176,36 @@ func TestRTPMetricserRepeatedBindReusesExistingFamilies(t *testing.T) {
 func TestRTPLegOutcomes(t *testing.T) {
 	reg := prometheus.NewRegistry()
 	m := newMetricserWithRegistry(reg)
-	m.RTPLegOutcome("carrier-a", "phone", "US", "outbound", "caller_to_callee", true)
-	m.RTPLegOutcome("carrier-a", "phone", "US", "outbound", "callee_to_caller", false)
-	families, err := reg.Gather()
-	require.NoError(t, err)
-	for leg, result := range map[string]string{"caller_to_callee": "observed", "callee_to_caller": "missing"} {
-		sample := requireRTPMetric(t, families, "sip_exporter_rtp_leg_outcomes_total", map[string]string{
-			"carrier": "carrier-a", "ua_type": "phone", "source_country": "US", "direction": "outbound",
-			"media_leg": leg, "result": result,
-		})
-		require.InDelta(t, 1.0, sample.GetCounter().GetValue(), 0.001)
+	const forward, reverse = "caller_to_callee", "callee_to_caller"
+	initLegs := func() {
+		for _, leg := range []string{forward, reverse} {
+			m.InitRTPLegOutcomes("carrier-a", "phone", "US", "outbound", leg)
+		}
 	}
+	check := func(want float64) {
+		t.Helper()
+		families, err := reg.Gather()
+		require.NoError(t, err)
+		for leg, outcome := range map[string]string{forward: "observed", reverse: "missing"} {
+			for _, result := range []string{"observed", "missing"} {
+				sample := requireRTPMetric(t, families, "sip_exporter_rtp_leg_outcomes_total", map[string]string{
+					"carrier": "carrier-a", "ua_type": "phone", "source_country": "US", "direction": "outbound",
+					"media_leg": leg, "result": result,
+				})
+				if result == outcome {
+					require.InDelta(t, want, sample.GetCounter().GetValue(), 0.001)
+				} else {
+					require.Zero(t, sample.GetCounter().GetValue())
+				}
+			}
+		}
+	}
+	initLegs()
+	check(0)
+	m.RTPLegOutcome("carrier-a", "phone", "US", "outbound", forward, true)
+	m.RTPLegOutcome("carrier-a", "phone", "US", "outbound", reverse, false)
+	initLegs()
+	check(1)
 }
 
 func TestRTPPacketsAndLoss(t *testing.T) {

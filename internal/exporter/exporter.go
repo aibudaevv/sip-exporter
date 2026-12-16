@@ -97,7 +97,6 @@ const (
 	sipPartsCount                = 3
 	minSIPParts                  = 2
 	minResponseStatusLen         = 3
-	tagPrefixLen                 = 5
 	nanosPerMs           float64 = 1e6
 	htonsShift                   = 8
 	htonsMask            uint16  = 0xFF00
@@ -160,6 +159,7 @@ type (
 		timestamp time.Time
 	}
 	inviteTransaction struct {
+		initial   bool // Observed the request without a To-tag.
 		reinvite  bool
 		final     bool
 		timestamp time.Time
@@ -1511,7 +1511,7 @@ func (e *exporter) handleRequest(carrier, uaType, sourceCountry, direction strin
 	case bytes.Equal(packet.Method, []byte("REGISTER")):
 		e.storeRegisterTime(string(packet.CallID), carrier, uaType, sourceCountry, packet.SourceIP)
 	case bytes.Equal(packet.Method, []byte("INVITE")):
-		e.observeInviteTransaction(string(packet.CallID), string(packet.CSeq.ID), isReinvite, string(packet.From.Tag))
+		e.observeInviteTransaction(packet, isReinvite)
 		if !isReinvite && !isRetransmission {
 			e.storeInviteTime(string(packet.CallID), carrier, uaType, sourceCountry, direction)
 			e.inviteBurstTracker.record(packet.SourceIP, carrier, sourceCountry, direction, e.services.metricser)
@@ -1726,7 +1726,7 @@ func (e *exporter) handleInvite200OK(
 	expiresAt := time.Now().Add(time.Duration(expires) * time.Second)
 
 	callID := string(packet.CallID)
-	callerTag := string(packet.From.Tag)
+	var callerTag string
 	if isReinvite {
 		zap.L().Debug("refresh sip dialog (re-INVITE)",
 			zap.String("session", dialogID),
@@ -1738,6 +1738,12 @@ func (e *exporter) handleInvite200OK(
 		callerTag = dialog.CallerTag
 		carrier, uaType, sourceCountry, direction = dialog.Carrier, dialog.UAType, dialog.SourceCountry, dialog.Direction
 	} else {
+		key := inviteSDPKey{callID: callID, cseqID: string(packet.CSeq.ID), fromTag: string(packet.From.Tag)}
+		e.inviteTransactionMu.Lock()
+		if e.inviteTransactions[key].initial {
+			callerTag = key.fromTag
+		}
+		e.inviteTransactionMu.Unlock()
 		zap.L().Debug("create sip dialog",
 			zap.String("session", dialogID),
 			zap.Int("expires_sec", expires))
@@ -1770,6 +1776,11 @@ func (e *exporter) handleInvite200OK(
 	}
 	offer, answer, mode := sdp.Negotiate(offerSDP, answerSDP)
 	offerLabels, answerLabels := mediaPairLabels(labels, mode, callerTag, packet.From.Tag, packet.To.Tag)
+	for _, side := range [...]mediatracker.MediaLabels{offerLabels, answerLabels} {
+		if leg := side.ExpectedLeg(); leg != 0 {
+			e.services.metricser.InitRTPLegOutcomes(carrier, uaType, sourceCountry, direction, leg.String())
+		}
+	}
 
 	e.mediaLifecycleMu.Lock()
 	defer e.mediaLifecycleMu.Unlock()
@@ -1845,14 +1856,16 @@ func (e *exporter) handleBye200OK(packet dto.Packet, _ string) error {
 
 	zap.L().Debug("delete sip dialog", zap.String("delete session", dialogID))
 	result := e.services.dialoger.Delete(dialogID)
-	e.closeInviteTransactions(string(packet.CallID))
-	e.fasTracker.finalizeOnBye(string(packet.CallID), e.services.metricser)
-
 	if delayMs, byeCarrier, byeUAType, byeSC, ok := e.measureByeTime(string(packet.CallID)); ok {
 		e.services.metricser.UpdatePBD(byeCarrier, byeUAType, byeSC, result.Direction, delayMs)
 	}
 
-	rtpResult, _ := e.unregisterMedia(string(packet.CallID), true)
+	if result.CallID == "" {
+		return nil
+	}
+	e.closeInviteTransactions(result.CallID)
+	e.fasTracker.finalizeOnBye(result.CallID, e.services.metricser)
+	rtpResult, _ := e.unregisterMedia(result.CallID, true)
 	e.handleRTPDialogResult(rtpResult, result.Carrier, result.UAType, result.SourceCountry, result.Direction)
 	if result.Duration > 0 {
 		e.services.metricser.UpdateSPD(
@@ -1939,25 +1952,21 @@ func extractTag(value []byte) []byte {
 		}
 	}
 
-	tagIdx := bytes.Index(bytes.ToLower(value[searchStart:]), []byte(";tag="))
-	if tagIdx == -1 {
-		return nil
+	_, params, _ := bytes.Cut(value[searchStart:], []byte(";"))
+	for param := range bytes.SplitSeq(params, []byte(";")) {
+		name, tag, ok := bytes.Cut(param, []byte("="))
+		if !ok || !bytes.EqualFold(bytes.TrimSpace(name), []byte("tag")) {
+			continue
+		}
+		for len(tag) > 0 && (tag[0] == ' ' || tag[0] == '\t') {
+			tag = tag[1:]
+		}
+		if end := bytes.IndexAny(tag, " \t\r\n>"); end >= 0 {
+			return tag[:end]
+		}
+		return tag
 	}
-	tagIdx += searchStart
-
-	start := tagIdx + tagPrefixLen
-	end := start
-
-	for end < len(value) &&
-		value[end] != ';' &&
-		value[end] != '\r' &&
-		value[end] != '\n' &&
-		value[end] != ' ' &&
-		value[end] != '>' {
-		end++
-	}
-
-	return value[start:end]
+	return nil
 }
 
 func normalizeDialogID(callID, fromTag, toTag []byte) (string, error) {
@@ -2235,17 +2244,19 @@ func (e *exporter) storeInviteSDP(callID, cseqID string, body []byte, fromTags .
 	}
 }
 
-func (e *exporter) observeInviteTransaction(callID, cseqID string, reinvite bool, fromTags ...string) {
+func (e *exporter) observeInviteTransaction(packet dto.Packet, reinvite bool) {
 	e.inviteTransactionMu.Lock()
 	defer e.inviteTransactionMu.Unlock()
 	if e.inviteTransactions == nil {
 		e.inviteTransactions = make(map[inviteSDPKey]inviteTransaction)
 	}
-	key := inviteSDPKey{callID: callID, cseqID: cseqID, fromTag: inviteFromTag(fromTags)}
+	key := inviteSDPKey{callID: string(packet.CallID), cseqID: string(packet.CSeq.ID), fromTag: string(packet.From.Tag)}
 	if transaction, ok := e.inviteTransactions[key]; ok && transaction.final {
 		return
 	}
-	e.inviteTransactions[key] = inviteTransaction{reinvite: reinvite, timestamp: time.Now()}
+	e.inviteTransactions[key] = inviteTransaction{
+		initial: len(packet.To.Tag) == 0, reinvite: reinvite, timestamp: time.Now(),
+	}
 }
 
 func (e *exporter) classifyInviteResponse(packet dto.Packet) (bool, bool, bool) {
