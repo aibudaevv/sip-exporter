@@ -21,18 +21,18 @@ type qualitySample struct {
 	values []float64
 }
 
-func (m *qualityMetricser) UpdateRTPMOS(carrier, ua, codec, country, direction string, mos float64) {
-	labels := rtpMetricLabels{carrier, ua, codec, country, direction}
+func (m *qualityMetricser) UpdateRTPMOS(carrier, ua, codec, country, direction, _ string, mos float64) {
+	labels := rtpMetricLabels{0, carrier, ua, codec, country, direction}
 	m.mos = append(m.mos, qualitySample{labels, []float64{mos}})
 }
 
 func (m *qualityMetricser) UpdateRTPMOSVariants(carrier, ua, codec, country, direction string, f1, f2, adapt float64) {
-	labels := rtpMetricLabels{carrier, ua, codec, country, direction}
+	labels := rtpMetricLabels{0, carrier, ua, codec, country, direction}
 	m.variants = append(m.variants, qualitySample{labels, []float64{f1, f2, adapt}})
 }
 
 func (m *qualityMetricser) UpdateRTPRFactor(carrier, ua, codec, country, direction string, r float64) {
-	labels := rtpMetricLabels{carrier, ua, codec, country, direction}
+	labels := rtpMetricLabels{0, carrier, ua, codec, country, direction}
 	m.rFactor = append(m.rFactor, qualitySample{labels, []float64{r}})
 }
 
@@ -69,7 +69,7 @@ func TestUpdateRTPMetricsQuality(t *testing.T) {
 			check := func(samples []qualitySample, want ...float64) {
 				t.Helper()
 				require.Len(t, samples, 1)
-				require.Equal(t, rtpMetricLabels{"carrier-a", "yealink", "PCMU", "US", "inbound"}, samples[0].labels)
+				require.Equal(t, rtpMetricLabels{0, "carrier-a", "yealink", "PCMU", "US", "inbound"}, samples[0].labels)
 				require.InDeltaSlice(t, want, samples[0].values, 0.0001)
 			}
 			check(m.mos, tt.mos)

@@ -53,7 +53,7 @@ func (d *blockingCleanupDialoger) Cleanup() []service.CleanupResult {
 	return results
 }
 
-func (d *blockingRefreshDialoger) Refresh(dialogID string, expiresAt time.Time) bool {
+func (d *blockingRefreshDialoger) Refresh(dialogID string, expiresAt time.Time) (service.DialogParams, bool) {
 	close(d.started)
 	<-d.continueRefresh
 	return d.Dialoger.Refresh(dialogID, expiresAt)
@@ -638,7 +638,8 @@ func TestRTPMetricHandlePreservesPacketOutcomes(t *testing.T) {
 			}
 
 			require.Equal(t, 1, mm.rtpBindCalls)
-			require.Equal(t, [][5]string{{"carrier-a", "yealink", "PCMU", "US", "inbound"}}, mm.rtpBindLabels)
+			wantLabels := [][6]string{{"carrier-a", "yealink", "PCMU", "US", "inbound", "unknown"}}
+			require.Equal(t, wantLabels, mm.rtpBindLabels)
 			require.Equal(t, tt.wantPackets, mm.rtpPacketsCalls)
 			require.Equal(t, tt.wantPDVSamples, mm.rtpPDVCalls)
 			if tt.wantPDVSamples > 0 {
@@ -1130,8 +1131,46 @@ func TestIsRTCPPayload(t *testing.T) {
 	}
 }
 
+func TestRTPMediaLegCache(t *testing.T) {
+	m := &mockMetricser{}
+	e := newFasTestExporter(m, time.Hour)
+	e.storeInviteSDP("call", "", []byte(fasSdpOffer), "from-tag")
+	require.NoError(t, e.handleInvite200OK("a", "", "", "inbound", fasInvite200OK("call", fasSdpNormal), false))
+	a, b := net.IPv4(10, 0, 0, 2), net.IPv4(10, 0, 0, 1)
+	for _, seq := range []uint16{1, 2, 3} {
+		e.pktTimestamp = time.Unix(1000, 0).Add(time.Duration(seq) * 20 * time.Millisecond)
+		_, err := e.handleRTP(a, 5004, b, 5004, makeRTPPayloadSeqTimestamp(1, seq, uint32(seq)*160))
+		require.NoError(t, err)
+	}
+	for _, seq := range []uint16{1, 3} {
+		e.pktTimestamp = time.Unix(1000, 0).Add(time.Duration(seq) * 36 * time.Millisecond)
+		_, err := e.handleRTP(b, 5004, a, 5004, makeRTPPayloadSeqTimestamp(1, seq, uint32(seq)*160))
+		require.NoError(t, err)
+	}
+	require.Equal(t, 2, m.rtpBindCalls)
+	require.Equal(t, "caller_to_callee", m.rtpBindLabels[0][5])
+	require.Equal(t, "callee_to_caller", m.rtpBindLabels[1][5])
+	require.Equal(t, 5, m.rtpPacketsCalls)
+	require.Equal(t, uint64(1), m.rtpLossValue)
+	streams := e.mediaTracker.Snapshot()
+	require.Len(t, streams, 2)
+	for _, stream := range streams {
+		if stream.Leg == mediatracker.CallerToCallee {
+			require.Zero(t, stream.JitterMs)
+			require.InDelta(t, 4.4093, stream.MOS, 0.0001)
+			continue
+		}
+		require.Equal(t, mediatracker.CalleeToCaller, stream.Leg)
+		require.InDelta(t, 2, stream.JitterMs, 0.0001)
+		require.Less(t, stream.MOS, 2.0)
+	}
+}
+
 func TestRTPNegotiatedDirection(t *testing.T) {
 	const (
+		fwd      = mediatracker.CallerToCallee
+		rev      = mediatracker.CalleeToCaller
+		both     = fwd | rev
 		send     = "a=sendonly\r\n"
 		recv     = "a=recvonly\r\n"
 		inactive = "a=inactive\r\n"
@@ -1144,23 +1183,25 @@ func TestRTPNegotiatedDirection(t *testing.T) {
 		name, offer, answer string
 		forward, reverse    bool
 		want                mediatracker.RTPDialogResult
+		expected, seen      mediatracker.MediaLeg
 	}{
-		{"sendonly to recvonly", send, recv, true, false, observed},
-		{"sendrecv missing reverse", "", "", true, false, oneWay},
-		{"sendrecv missing forward", "", "", false, true, oneWay},
-		{"sendrecv both", "", "", true, true, observed},
-		{"recvonly to sendonly", recv, send, false, true, observed},
-		{"default to recvonly", "", recv, true, false, observed},
-		{"default to sendonly", "", send, false, true, observed},
-		{"unexpected reverse", send, recv, false, true, oneWay},
-		{"unexpected forward", recv, send, true, false, oneWay},
-		{"both", send, recv, true, true, observed},
-		{"missing", send, recv, false, false, mediatracker.RTPDialogResult{MediaExpected: true}},
-		{"inactive", "", inactive, false, false, mediatracker.RTPDialogResult{}},
-		{"invalid answer", send, send, true, false, oneWay},
-		{"multiple audio", send + extra, recv, true, false, oneWay},
-		{"partial rejection forward", send + extra, recv + rejected, true, false, observed},
-		{"partial rejection reverse", send + extra, recv + rejected, false, true, oneWay},
+		{"sendonly to recvonly", send, recv, true, false, observed, fwd, fwd},
+		{"sendrecv missing reverse", "", "", true, false, oneWay, both, fwd},
+		{"sendrecv missing forward", "", "", false, true, oneWay, both, rev},
+		{"sendrecv both", "", "", true, true, observed, both, both},
+		{"recvonly to sendonly", recv, send, false, true, observed, rev, rev},
+		{"default to recvonly", "", recv, true, false, observed, fwd, fwd},
+		{"default to sendonly", "", send, false, true, observed, rev, rev},
+		{"unexpected reverse", send, recv, false, true, oneWay, fwd, 0},
+		{"unexpected forward", recv, send, true, false, oneWay, rev, 0},
+		{"both", send, recv, true, true, observed, fwd, fwd},
+		{"missing", send, recv, false, false, mediatracker.RTPDialogResult{MediaExpected: true}, fwd, 0},
+		{"no packets", "", "", false, false, mediatracker.RTPDialogResult{MediaExpected: true}, both, 0},
+		{"inactive", "", inactive, false, false, mediatracker.RTPDialogResult{}, 0, 0},
+		{"invalid answer", send, send, true, false, oneWay, 0, 0},
+		{"multiple audio", send + extra, recv, true, false, oneWay, 0, 0},
+		{"partial rejection forward", send + extra, recv + rejected, true, false, observed, fwd, fwd},
+		{"partial rejection reverse", send + extra, recv + rejected, false, true, oneWay, fwd, 0},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1186,6 +1227,7 @@ func TestRTPNegotiatedDirection(t *testing.T) {
 			}
 			require.NoError(t, e.handleMessage("carrier", "", answer))
 			result, _ := e.unregisterMedia("call", true)
+			tt.want.ExpectedLegs, tt.want.ObservedLegs = tt.expected, tt.seen
 			require.Equal(t, tt.want, result)
 			require.Empty(t, e.rtpEndpointRefs)
 		})
@@ -1448,22 +1490,27 @@ func TestRTPInactiveFAS(t *testing.T) {
 }
 
 func TestRTPReinviteDirection(t *testing.T) {
+	const (
+		fwd = mediatracker.CallerToCallee
+		rev = mediatracker.CalleeToCaller
+	)
 	tests := []struct {
 		name, initial, next string
 		swap, wantOneWay    bool
+		expected, seen      mediatracker.MediaLeg
 	}{
-		{"hold music", "", "a=recvonly\r\n", false, false},
-		{"resume from hold", "a=inactive\r\n", "", false, true},
-		{"resume from music", "a=recvonly\r\n", "", false, true},
-		{"opposite initiator", "", "a=sendonly\r\n", true, false},
-		{"opposite initiator wrong direction", "", "a=recvonly\r\n", true, true},
+		{"hold music", "", "a=recvonly\r\n", false, false, fwd, fwd},
+		{"resume from hold", "a=inactive\r\n", "", false, true, fwd | rev, fwd},
+		{"resume from music", "a=recvonly\r\n", "", false, true, fwd | rev, fwd},
+		{"opposite initiator", "", "a=sendonly\r\n", true, false, fwd, fwd},
+		{"opposite initiator wrong direction", "", "a=recvonly\r\n", true, true, rev, 0},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			e := newFasTestExporter(&mockMetricser{}, time.Hour)
 			e.storeInviteSDP("call", "", []byte(fasSdpOffer), "from-tag")
 			initial := fasInvite200OK("call", fasSdpNormal+tt.initial)
-			require.NoError(t, e.handleInvite200OK("a", "", "", "", initial, false))
+			require.NoError(t, e.handleInvite200OK("a", "", "", "inbound", initial, false))
 			offer, answer := fasSdpOffer, fasSdpNormal
 			if tt.swap {
 				offer, answer = answer, offer
@@ -1473,21 +1520,28 @@ func TestRTPReinviteDirection(t *testing.T) {
 				next.From.Tag, next.To.Tag = next.To.Tag, next.From.Tag
 			}
 			e.storeInviteSDP("call", "", []byte(offer), string(next.From.Tag))
-			require.NoError(t, e.handleInvite200OK("a", "", "", "", next, true))
+			require.NoError(t, e.handleInvite200OK("b", "", "", "outbound", next, true))
 			require.Len(t, e.rtpEndpointRefs, 4)
 			if tt.initial == "a=inactive\r\n" {
 				require.Zero(t, e.fasTracker.Size())
 			}
 			_, err := e.handleRTP(net.IPv4(10, 0, 0, 2), 5004, net.IPv4(10, 0, 0, 1), 5004, makeRTPPayload(1))
 			require.NoError(t, err)
+			streams := e.mediaTracker.Snapshot()
+			require.Len(t, streams, 1)
+			require.Equal(t, fwd, streams[0].Leg)
+			require.Equal(t, "inbound", streams[0].Direction)
+			require.Equal(t, "a", streams[0].Carrier)
 			// A retransmitted answer without a cached offer leaves the revision intact.
-			require.NoError(t, e.handleInvite200OK("a", "", "", "", next, true))
+			require.NoError(t, e.handleInvite200OK("b", "", "", "outbound", next, true))
 			id, err := normalizeDialogID(next.CallID, next.From.Tag, next.To.Tag)
 			require.NoError(t, err)
-			require.True(t, e.services.dialoger.Refresh(id, time.Now().Add(-time.Second)))
+			_, refreshed := e.services.dialoger.Refresh(id, time.Now().Add(-time.Second))
+			require.True(t, refreshed)
 			expired := e.cleanupExpiredDialogs()
 			require.Len(t, expired, 1)
 			want := mediatracker.RTPDialogResult{MediaExpected: true, RTPObserved: true, OneWay: tt.wantOneWay}
+			want.ExpectedLegs, want.ObservedLegs = tt.expected, tt.seen
 			require.Equal(t, want, expired[0].rtp)
 			require.Empty(t, e.cleanupExpiredDialogs())
 			require.Empty(t, e.rtpEndpointRefs)

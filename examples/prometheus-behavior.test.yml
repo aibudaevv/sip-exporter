@@ -272,13 +272,13 @@ tests:
     interval: 30s
     input_series:
       # 900 observations at 3.18 and 100 at 4.41 give MOS 3.303. Averaging the codec means gives 3.795.
-      - series: 'sip_exporter_rtp_mos_score_sum{carrier="mixed",codec="PCMU"}'
+      - series: 'sip_exporter_rtp_mos_score_sum{carrier="mixed",codec="PCMU",media_leg="caller_to_callee"}'
         values: '0+2862x11'
-      - series: 'sip_exporter_rtp_mos_score_count{carrier="mixed",codec="PCMU"}'
+      - series: 'sip_exporter_rtp_mos_score_count{carrier="mixed",codec="PCMU",media_leg="caller_to_callee"}'
         values: '0+900x11'
-      - series: 'sip_exporter_rtp_mos_score_sum{carrier="mixed",codec="PCMA"}'
+      - series: 'sip_exporter_rtp_mos_score_sum{carrier="mixed",codec="PCMA",media_leg="callee_to_caller"}'
         values: '0+441x11'
-      - series: 'sip_exporter_rtp_mos_score_count{carrier="mixed",codec="PCMA"}'
+      - series: 'sip_exporter_rtp_mos_score_count{carrier="mixed",codec="PCMA",media_leg="callee_to_caller"}'
         values: '0+100x11'
     promql_expr_test:
       - expr: 'ALERTS{alertname="RTPMOSLow"}'
@@ -313,3 +313,43 @@ tests:
       - expr: alert:SIPSessionDurationLow
         eval_time: 20m
         exp_samples: [{labels: '{job="sip-exporter",instance="a",carrier="short"}', value: 20}]
+
+  - name: directional RTP table with sparse counters and a legacy series
+    interval: 30s
+    input_series:
+      - series: 'sip_exporter_rtp_packets_total{media_leg="caller_to_callee"}'
+        values: '0+100x10'
+      - series: 'sip_exporter_rtp_packets_total{media_leg="callee_to_caller"}'
+        values: '0+90x10'
+      - series: 'sip_exporter_rtp_packets_lost_total{media_leg="callee_to_caller"}'
+        values: '0+10x10'
+      - series: 'sip_exporter_rtp_packets_total{carrier="legacy"}'
+        values: '0+500x10'
+      - series: 'sip_exporter_rtp_leg_outcomes_total{media_leg="caller_to_callee",result="observed"}'
+        values: '0+10x10'
+      - series: 'sip_exporter_rtp_leg_outcomes_total{media_leg="callee_to_caller",result="missing"}'
+        values: '0+10x10'
+      - series: 'sip_exporter_rtp_mos_score_sum{media_leg="caller_to_callee"}'
+        values: '0+40x10'
+      - series: 'sip_exporter_rtp_mos_score_count{media_leg="caller_to_callee"}'
+        values: '0+10x10'
+      - series: 'sip_exporter_rtp_jitter_milliseconds_bucket{media_leg="callee_to_caller",le="100"}'
+        values: '0+20x10'
+      - series: 'sip_exporter_rtp_jitter_milliseconds_bucket{media_leg="callee_to_caller",le="+Inf"}'
+        values: '0+20x10'
+    promql_expr_test:
+      - expr: doc:rtp-media-legs
+        eval_time: 5m
+        exp_samples:
+          - labels: '{indicator="Packet loss (%)",media_leg="caller_to_callee"}'
+            value: 0
+          - labels: '{indicator="Packet loss (%)",media_leg="callee_to_caller"}'
+            value: 10
+          - labels: '{indicator="RTP presence (%)",media_leg="caller_to_callee"}'
+            value: 100
+          - labels: '{indicator="RTP presence (%)",media_leg="callee_to_caller"}'
+            value: 0
+          - labels: '{indicator="MOS avg",media_leg="caller_to_callee"}'
+            value: 4
+          - labels: '{indicator="Jitter p95 (ms)",media_leg="callee_to_caller"}'
+            value: 95

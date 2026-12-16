@@ -44,7 +44,26 @@ func TestRTPBothDirections(t *testing.T) {
 	}, 15*time.Second, 3*time.Second,
 		"rtp_active_streams{codec=PCMA} must reflect both media directions (>=2)")
 
+	const (
+		forward = `media_leg="caller_to_callee"`
+		reverse = `media_leg="callee_to_caller"`
+		packets = "sip_exporter_rtp_packets_total"
+		lost    = "sip_exporter_rtp_packets_lost_total"
+	)
+	// Skip a single sequence number only on the way back to the caller.
+	sendControlledRTP(t, uacMediaNum, []uint16{12})
+	waitForMetrics(t, endpoint,
+		metricExpectation{packets, float64(len(rtpSeqs)), []string{pcmaFilter, forward}},
+		metricExpectation{packets, float64(len(rtpSeqs) + 1), []string{pcmaFilter, reverse}},
+		metricExpectation{lost, 1, []string{pcmaFilter, reverse}})
+	require.False(t, metricLineExists(t, endpoint, lost, forward))
 	wait()
+	for _, leg := range []string{forward, reverse} {
+		for _, name := range []string{"sip_exporter_rtp_jitter_milliseconds_count", "sip_exporter_rtp_mos_score_count"} {
+			require.True(t, metricLineExists(t, endpoint, name, pcmaFilter, leg))
+			require.Positive(t, getMetricByLabel(t, endpoint, name, pcmaFilter, leg))
+		}
+	}
 }
 
 // Configs used by the full-integration test: the SIPp loopback traffic

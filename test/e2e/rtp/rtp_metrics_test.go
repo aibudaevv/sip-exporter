@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -39,7 +40,7 @@ type metricSample struct {
 
 var metricValuePattern = regexp.MustCompile(`^(?:NaN|[+-]?Inf|[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)$`)
 
-// getRTPMetric reads exactly one RTP metric sample with the PCMA codec label.
+// getRTPMetric reads the PCMA total across media directions.
 func getRTPMetric(t *testing.T, endpoint, name string) float64 {
 	t.Helper()
 	return getMetricByLabel(t, endpoint, name, pcmaFilter)
@@ -333,6 +334,22 @@ func getMetricByLabel(t *testing.T, endpoint, name string, labels ...string) flo
 		return 0
 	}
 	matches := metricSamplesWithLabels(readMetricSamples(t, endpoint, name), filterLabels)
+	// Existing aggregate assertions span both media directions. Other label
+	// differences must still fail rather than mask duplicate series.
+	if len(matches) > 1 && matches[0].labels["media_leg"] != "" {
+		var total float64
+		seen := make(map[string]bool)
+		for _, sample := range matches {
+			leg := sample.labels["media_leg"]
+			require.NotEmpty(t, leg)
+			require.False(t, seen[leg], "duplicate media leg for %s", name)
+			seen[leg] = true
+			delete(sample.labels, "media_leg")
+			require.True(t, maps.Equal(matches[0].labels, sample.labels), "different base labels for %s", name)
+			total += sample.value
+		}
+		return total
+	}
 	value, err := singleMetricValue(matches)
 	require.NoError(t, err, "read metric %s with labels %q", name, labels)
 	return value

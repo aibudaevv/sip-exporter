@@ -95,10 +95,11 @@ func TestDialogerRefresh(t *testing.T) {
 	})
 
 	newExpires := time.Now().Add(2 * time.Hour)
-	ok := d.Refresh("dialog-1", newExpires)
+	_, ok := d.Refresh("dialog-1", newExpires)
 	require.True(t, ok)
 
-	require.False(t, d.Refresh("non-existing", newExpires))
+	_, ok = d.Refresh("non-existing", newExpires)
+	require.False(t, ok)
 }
 
 func TestDialogerRefreshPreservesCreatedAt(t *testing.T) {

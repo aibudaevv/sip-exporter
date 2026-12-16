@@ -3231,6 +3231,105 @@
           "title": "Symmetric RTP Aliases",
           "description": "New source-port remaps and active learned aliases for SDP-correlated RTP. Source IP changes are not learned; no IP address or port is a metric label.",
           "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "decimals": 2,
+              "noValue": "N/A"
+            },
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "indicator\\media_leg"
+                },
+                "properties": [
+                  {
+                    "id": "displayName",
+                    "value": "Metric"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "caller_to_callee"
+                },
+                "properties": [
+                  {
+                    "id": "displayName",
+                    "value": "Caller → Callee"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "callee_to_caller"
+                },
+                "properties": [
+                  {
+                    "id": "displayName",
+                    "value": "Callee → Caller"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "unknown"
+                },
+                "properties": [
+                  {
+                    "id": "displayName",
+                    "value": "Unknown"
+                  }
+                ]
+              }
+            ]
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 140,
+            "w": 24,
+            "h": 7
+          },
+          "id": 339,
+          "options": {
+            "showHeader": true
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "expr": "label_replace(\n  100 * sum by (media_leg) (rate(sip_exporter_rtp_packets_lost_total{instance=~\"$instance\",carrier=~\"$carrier\",direction=~\"$direction\",ua_type=~\"$ua_type\",source_country=~\"$source_country\",media_leg=~\".+\"}[$__rate_interval])) / (sum by (media_leg) (rate(sip_exporter_rtp_packets_total{instance=~\"$instance\",carrier=~\"$carrier\",direction=~\"$direction\",ua_type=~\"$ua_type\",source_country=~\"$source_country\",media_leg=~\".+\"}[$__rate_interval])) + sum by (media_leg) (rate(sip_exporter_rtp_packets_lost_total{instance=~\"$instance\",carrier=~\"$carrier\",direction=~\"$direction\",ua_type=~\"$ua_type\",source_country=~\"$source_country\",media_leg=~\".+\"}[$__rate_interval])) > 0) or 0 * (sum by (media_leg) (rate(sip_exporter_rtp_packets_total{instance=~\"$instance\",carrier=~\"$carrier\",direction=~\"$direction\",ua_type=~\"$ua_type\",source_country=~\"$source_country\",media_leg=~\".+\"}[$__rate_interval])) > 0),\n  \"indicator\", \"Packet loss (%)\", \"media_leg\", \".+\"\n)\nor\nlabel_replace(\n  histogram_quantile(0.95, sum by (le, media_leg) (rate(sip_exporter_rtp_jitter_milliseconds_bucket{instance=~\"$instance\",carrier=~\"$carrier\",direction=~\"$direction\",ua_type=~\"$ua_type\",source_country=~\"$source_country\",media_leg=~\".+\"}[$__rate_interval]))) >= 0,\n  \"indicator\", \"Jitter p95 (ms)\", \"media_leg\", \".+\"\n)\nor\nlabel_replace(\n  sum by (media_leg) (rate(sip_exporter_rtp_mos_score_sum{instance=~\"$instance\",carrier=~\"$carrier\",direction=~\"$direction\",ua_type=~\"$ua_type\",source_country=~\"$source_country\",media_leg=~\".+\"}[$__rate_interval])) / (sum by (media_leg) (rate(sip_exporter_rtp_mos_score_count{instance=~\"$instance\",carrier=~\"$carrier\",direction=~\"$direction\",ua_type=~\"$ua_type\",source_country=~\"$source_country\",media_leg=~\".+\"}[$__rate_interval])) > 0),\n  \"indicator\", \"MOS avg\", \"media_leg\", \".+\"\n)\nor\nlabel_replace(\n  100 * (sum by (media_leg) (rate(sip_exporter_rtp_leg_outcomes_total{instance=~\"$instance\",carrier=~\"$carrier\",direction=~\"$direction\",ua_type=~\"$ua_type\",source_country=~\"$source_country\",media_leg=~\".+\",result=\"observed\"}[$__rate_interval])) or 0 * sum by (media_leg) (rate(sip_exporter_rtp_leg_outcomes_total{instance=~\"$instance\",carrier=~\"$carrier\",direction=~\"$direction\",ua_type=~\"$ua_type\",source_country=~\"$source_country\",media_leg=~\".+\"}[$__rate_interval]))) / (sum by (media_leg) (rate(sip_exporter_rtp_leg_outcomes_total{instance=~\"$instance\",carrier=~\"$carrier\",direction=~\"$direction\",ua_type=~\"$ua_type\",source_country=~\"$source_country\",media_leg=~\".+\"}[$__rate_interval])) > 0),\n  \"indicator\", \"RTP presence (%)\", \"media_leg\", \".+\"\n)",
+              "format": "table",
+              "instant": true,
+              "range": false,
+              "refId": "A"
+            }
+          ],
+          "transformations": [
+            {
+              "id": "groupingToMatrix",
+              "options": {
+                "columnField": "media_leg",
+                "rowField": "indicator",
+                "valueField": "Value",
+                "emptyValue": "null"
+              }
+            }
+          ],
+          "title": "RTP Quality by Media Direction",
+          "description": "Compare RTP at the capture point by original SIP caller and callee. Presence is the percentage of expected directions with RTP in the final SDP revision of completed calls. Unknown directions are excluded from presence. A missing value means insufficient data.",
+          "type": "table"
         }
       ],
       "title": "RTP Media Analysis",

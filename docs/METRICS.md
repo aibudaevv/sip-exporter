@@ -64,7 +64,9 @@ SIP metrics use a multi-layer label model. Most SIP metrics include **four base 
 > | **Base SIP** | SIP requests and status responses, SER/SEER/ISA/SCR/ASR/NER, SDC/ISS, RRD/SPD/TTR/PDD/ORD/LRD/PBD, VQ reports, sessions, registration health (`register_success_total`, `register_success_ratio`, `active_registrations`) | `carrier, ua_type, source_country, direction` |
 > | **Reg failure** | `register_failure_total` | `carrier, ua_type, source_country, direction, code` |
 > | **Retransmission** | `sip_retransmission_total` | `carrier, ua_type, source_country, direction, method` |
-> | **RTP** | `rtp_packets_total`, `rtp_packets_lost_total`, `rtp_duplicate_packets_total`, `rtp_out_of_order_total`, `rtp_jitter_milliseconds`, `rtp_pdv_milliseconds`, `rtp_mos_score`, `rtp_mos_f1`, `rtp_mos_f2`, `rtp_mos_adaptive`, `rtp_r_factor`, `rtp_burst_loss_density`, `rtp_gap_loss_density`, `rtp_active_streams` | `carrier, ua_type, codec, source_country, direction` |
+> | **RTP** | `rtp_duplicate_packets_total`, `rtp_out_of_order_total`, `rtp_pdv_milliseconds`, `rtp_mos_f1`, `rtp_mos_f2`, `rtp_mos_adaptive`, `rtp_r_factor`, `rtp_burst_loss_density`, `rtp_gap_loss_density`, `rtp_active_streams` | `carrier, ua_type, codec, source_country, direction` |
+> | **RTP media leg** | `rtp_packets_total`, `rtp_packets_lost_total`, `rtp_jitter_milliseconds`, `rtp_mos_score` | `carrier, ua_type, codec, source_country, direction, media_leg` |
+> | **RTP presence** | `rtp_leg_outcomes_total` | `carrier, ua_type, source_country, direction, media_leg, result` |
 > | **RTP dialog** | `rtp_oneway_calls_total`, `sessions_missing_rtp_total` | `carrier, ua_type, source_country, direction` |
 > | **RTP alias learned** | `rtp_endpoint_mismatch_total` | `carrier, direction, type` |
 > | **RTP alias active** | `rtp_alias_active` | `carrier, direction` |
@@ -860,19 +862,46 @@ counted; RTP without a correlated dialog is dropped.
 
 `{carrier="...",ua_type="...",codec="...",source_country="..."}` — `codec` is the RTP payload-type name resolved from SDP `a=rtpmap` (e.g. `PCMU`, `PCMA`, `opus`) with a static fallback table (RFC 3551). `source_country` is inherited from the SIP dialog (resolved at INVITE time).
 
-`sip_exporter_rtp_packets_total{carrier,ua_type,codec,source_country,direction}` *(counter)*: correlated RTP packets accepted by stream sequence accounting. Duplicate and out-of-order packets are counted separately and excluded here. This is not the total UDP traffic at the interface.
+### RTP direction and presence
 
-`sip_exporter_rtp_packets_lost_total{carrier,ua_type,codec,source_country,direction}` *(counter)*: packets detected as lost via RTP sequence-number gaps.
+`direction` describes the SIP call. The `media_leg` label identifies the RTP path relative
+to the original INVITE. `caller_to_callee` goes from the calling party to the called party
+and `callee_to_caller` goes the other way. Either party can send a re-INVITE without changing
+these roles. Mapping them to subscriber and carrier depends on the network topology.
+
+A destination match identifies the receiver. A source-only match identifies the sender.
+A learned alias inherits its SDP endpoint's role. Ambiguous SDP, shared endpoints and
+conflicting directions on one stream yield `unknown`. Previously exported samples remain unchanged.
+
+`sip_exporter_rtp_leg_outcomes_total{carrier,ua_type,source_country,direction,media_leg,result}` *(counter)*
+counts each expected direction once at BYE 200 OK or dialog expiry. A direction has
+`result="observed"` if the sensor saw at least one RTP packet on it in the final media
+revision, even if the stream has since expired. Otherwise the result is `missing`.
+A bidirectional call with no RTP contributes two missing outcomes. Negotiated one-way
+audio contributes only its expected direction. Inactive, rejected and ambiguous revisions
+do not contribute. RTP presence alone does not establish that speech was audible.
+
+The **RTP Quality by Media Direction** table shows packet loss, p95 jitter, mean MOS and
+the percentage of `observed` outcomes per direction over the query window. Without completed
+calls there is no presence estimate. After upgrading, the four directional metric families
+can have up to three series for each former series. For aggregate graphs, sum rates across
+`media_leg`. The directional table excludes historical series without the label.
+
+### RTP stream metrics
+
+`sip_exporter_rtp_packets_total{carrier,ua_type,codec,source_country,direction,media_leg}` *(counter)*: correlated RTP packets accepted by stream sequence accounting. Duplicate and out-of-order packets are counted separately and excluded here. This is not the total UDP traffic at the interface.
+
+`sip_exporter_rtp_packets_lost_total{carrier,ua_type,codec,source_country,direction,media_leg}` *(counter)*: packets detected as lost via RTP sequence-number gaps.
 
 `sip_exporter_rtp_duplicate_packets_total{carrier,ua_type,codec,source_country,direction}` *(counter)*: duplicate RTP packets detected (same sequence number as the previous packet, indicating retransmission or media loop).
 
 `sip_exporter_rtp_out_of_order_total{carrier,ua_type,codec,source_country,direction}` *(counter)*: out-of-order RTP packets detected (sequence number less than maxSeq, not a duplicate). High values indicate network reordering that can overwhelm jitter buffers.
 
-`sip_exporter_rtp_jitter_milliseconds{carrier,ua_type,codec,source_country,direction}` *(histogram, buckets 0.1..500 ms)*: smoothed interarrival jitter (RFC 3550 A.8).
+`sip_exporter_rtp_jitter_milliseconds{carrier,ua_type,codec,source_country,direction,media_leg}` *(histogram, buckets 0.1..500 ms)*: smoothed interarrival jitter (RFC 3550 A.8).
 
 `sip_exporter_rtp_pdv_milliseconds{carrier,ua_type,codec,source_country,direction}` *(histogram, buckets 1..500 ms)*: unsmoothed inter-packet deviation `|arrivalDelta − tsDelta|`. Unlike smoothed jitter, it preserves individual delay spikes. Only packets advancing the sequence contribute; duplicates, reordered packets and the first packet of a stream do not. Arrival time comes from kernel metadata (TPACKET_V3 in the current branch); a missing timestamp increments `rtp_kernel_timestamp_missing_total`. Interval differences cancel a constant clock offset, but not different clock frequencies. `direction` describes the SIP dialog: both RTP directions contribute to the same histogram, so their asymmetry cannot be isolated from it.
 
-`sip_exporter_rtp_mos_score{carrier,ua_type,codec,source_country,direction}` *(histogram, buckets 1.0..5.0)*: MOS-LQ estimated via the ITU-T G.107 E-model with a 60 ms jitter buffer assumption.
+`sip_exporter_rtp_mos_score{carrier,ua_type,codec,source_country,direction,media_leg}` *(histogram, buckets 1.0..5.0)*: MOS-LQ estimated via the ITU-T G.107 E-model with a 60 ms jitter buffer assumption.
 
 `sip_exporter_rtp_mos_f1{carrier,ua_type,codec,source_country,direction}` *(histogram, buckets 1.0..5.0)*: MOS-LQ with a strict jitter buffer (50 ms) — models low-latency endpoints that tolerate less jitter.
 

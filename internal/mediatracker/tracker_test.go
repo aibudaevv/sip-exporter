@@ -1335,14 +1335,15 @@ func TestTrackerNegotiatedRTP(t *testing.T) {
 		name, src, dst            string
 		srcPort, dstPort          uint16
 		alias, shared, wantOneWay bool
+		leg                       MediaLeg
 	}{
-		{"destination receiver", a, b, 4000, 5000, false, false, false},
-		{"destination sender", b, a, 5000, 4000, false, false, true},
-		{"source sender", a, other, 4000, 9000, false, false, false},
-		{"source receiver", b, other, 5000, 9000, false, false, true},
-		{"alias sender", a, other, 4100, 9000, true, false, false},
-		{"alias reverse", other, a, 9000, 4100, true, false, true},
-		{"shared receiver", a, b, 4000, 5000, false, true, true},
+		{"destination receiver", a, b, 4000, 5000, false, false, false, CallerToCallee},
+		{"destination sender", b, a, 5000, 4000, false, false, true, CalleeToCaller},
+		{"source sender", a, other, 4000, 9000, false, false, false, CallerToCallee},
+		{"source receiver", b, other, 5000, 9000, false, false, true, CalleeToCaller},
+		{"alias sender", a, other, 4100, 9000, true, false, false, CallerToCallee},
+		{"alias reverse", other, a, 9000, 4100, true, false, true, CalleeToCaller},
+		{"shared receiver", a, b, 4000, 5000, false, true, true, 0},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1352,6 +1353,7 @@ func TestTrackerNegotiatedRTP(t *testing.T) {
 			}
 			sender, receiver := sampleLabels("call"), sampleLabels("call")
 			sender.Role, receiver.Role = RoleSender, RoleReceiver
+			sender.ReceiveLeg, receiver.ReceiveLeg = CalleeToCaller, CallerToCallee
 			tr.Register(a, 4000, sender)
 			tr.Register(b, 5000, receiver)
 			if tt.alias {
@@ -1359,14 +1361,21 @@ func TestTrackerNegotiatedRTP(t *testing.T) {
 				require.True(t, ok)
 			}
 			start := time.Unix(1000, 0)
-			_, ok := tr.Observe(tt.src, tt.srcPort, tt.dst, tt.dstPort, newHeader(1, 160), start)
+			packet, ok := tr.Observe(tt.src, tt.srcPort, tt.dst, tt.dstPort, newHeader(1, 160), start)
 			require.True(t, ok)
+			require.Equal(t, tt.leg, packet.Leg)
+			require.Equal(t, tt.leg, tr.Snapshot()[0].Leg)
 			tr.SetNow(func() time.Time { return start.Add(2 * time.Second) })
 			tr.Cleanup()
 			require.Empty(t, tr.Snapshot())
 			tr.Unregister("another")
 			got, _ := tr.Unregister("call")
-			require.Equal(t, RTPDialogResult{MediaExpected: true, RTPObserved: true, OneWay: tt.wantOneWay}, got)
+			want := RTPDialogResult{MediaExpected: true, RTPObserved: true, OneWay: tt.wantOneWay}
+			if !tt.shared {
+				want.ExpectedLegs = CallerToCallee
+				want.ObservedLegs = tt.leg & CallerToCallee
+			}
+			require.Equal(t, want, got)
 			got, deleted := tr.Unregister("call")
 			require.Equal(t, RTPDialogResult{}, got)
 			require.Empty(t, deleted)
@@ -1376,13 +1385,15 @@ func TestTrackerNegotiatedRTP(t *testing.T) {
 
 func TestDirectionSourceAndDestinationSameStream(t *testing.T) {
 	tr := NewTracker(time.Second)
-	tr.Register("10.0.0.1", 4000, MediaLabels{CallID: "call", Role: RoleSender})
-	tr.Register("10.0.0.2", 5000, MediaLabels{CallID: "call", Role: RoleReceiver})
+	tr.Register("10.0.0.1", 4000, MediaLabels{CallID: "call", Role: RoleSender, ReceiveLeg: CalleeToCaller})
+	tr.Register("10.0.0.2", 5000, MediaLabels{CallID: "call", Role: RoleReceiver, ReceiveLeg: CallerToCallee})
 	_, ok := tr.Observe("10.0.0.2", 5000, "10.0.0.3", 6000, newHeader(1, 160), time.Unix(1, 0))
 	require.True(t, ok)
-	_, ok = tr.Observe("10.0.0.1", 4000, "10.0.0.2", 5000, newHeader(2, 320), time.Unix(2, 0))
+	conflict, ok := tr.Observe("10.0.0.1", 4000, "10.0.0.2", 5000, newHeader(2, 320), time.Unix(2, 0))
 	require.True(t, ok)
 	require.Equal(t, 1, tr.StreamCount())
+	require.Equal(t, "unknown", conflict.Leg.String())
+	require.Equal(t, "unknown", tr.Snapshot()[0].Leg.String())
 	got, _ := tr.Unregister("call")
 	require.Equal(t, RTPDialogResult{MediaExpected: true, RTPObserved: true}, got)
 }

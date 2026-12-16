@@ -149,6 +149,7 @@ type (
 		rtpRFactor         *prometheus.HistogramVec
 		rtpBurstLoss       *prometheus.HistogramVec
 		rtpGapLoss         *prometheus.HistogramVec
+		rtpLegOutcomes     *prometheus.CounterVec
 		rtpOneWayCalls     *prometheus.CounterVec
 		sessionsMissingRTP *prometheus.CounterVec
 		rtpActiveStreams   *prometheus.GaugeVec
@@ -222,14 +223,14 @@ type (
 		UpdateBillableSeconds(carrier, destinationCountry, direction string, duration time.Duration)
 		UpdateActiveRegistrations(counts []LabeledCount)
 		UpdateVQReport(carrier, uaType, sourceCountry, direction string, report *vq.SessionReport)
-		BindRTPMetrics(carrier, uaType, codec, sourceCountry, direction string) RTPMetricser
-		UpdateRTPPackets(carrier, uaType, codec, sourceCountry, direction string)
-		UpdateRTPLoss(carrier, uaType, codec, sourceCountry, direction string, lost uint64)
+		BindRTPMetrics(carrier, uaType, codec, sourceCountry, direction, leg string) RTPMetricser
+		UpdateRTPPackets(carrier, uaType, codec, sourceCountry, direction, leg string)
+		UpdateRTPLoss(carrier, uaType, codec, sourceCountry, direction, leg string, lost uint64)
 		UpdateRTPDuplicates(carrier, uaType, codec, sourceCountry, direction string)
 		UpdateRTPOutOfOrder(carrier, uaType, codec, sourceCountry, direction string)
-		UpdateRTPJitter(carrier, uaType, codec, sourceCountry, direction string, jitterMs float64)
+		UpdateRTPJitter(carrier, uaType, codec, sourceCountry, direction, leg string, jitterMs float64)
 		UpdateRTPPDV(carrier, uaType, codec, sourceCountry, direction string, pdvMs float64)
-		UpdateRTPMOS(carrier, uaType, codec, sourceCountry, direction string, mos float64)
+		UpdateRTPMOS(carrier, uaType, codec, sourceCountry, direction, leg string, mos float64)
 		UpdateRTPMOSVariants(carrier, uaType, codec, sourceCountry, direction string, f1, f2, adapt float64)
 		UpdateRTPRFactor(carrier, uaType, codec, sourceCountry, direction string, rFactor float64)
 		UpdateRTPLossDistribution(carrier, uaType, codec, sourceCountry, direction string,
@@ -237,6 +238,7 @@ type (
 		UpdateRTPActiveStreams(counts []LabeledCount)
 		RTPAliasLearned(carrier, direction, mismatchType string)
 		RTPAliasReleased(carrier, direction string)
+		RTPLegOutcome(carrier, uaType, sourceCountry, direction, leg string, observed bool)
 		OneWayCall(carrier, uaType, sourceCountry, direction string)
 		MissingRTP(carrier, uaType, sourceCountry, direction string)
 		UpdateRTCPJitter(carrier, uaType, codec, sourceCountry, direction string, jitterMs float64)
@@ -647,13 +649,14 @@ func (m *metrics) initRTPMetrics(reg *prometheus.Registry) {
 	mosBuckets := []float64{1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0}
 	rFactorBuckets := []float64{10, 20, 30, 40, 50, 60, 70, 80, 85, 90, 93, 100}
 	lossDensityBuckets := []float64{10, 25, 50, 75, 100}
-	rl := []string{"carrier", "ua_type", "codec", "source_country", "direction"}
+	legs := []string{"carrier", "ua_type", "codec", "source_country", "direction", "media_leg"}
+	rl := legs[:len(legs)-1]
 	m.rtpPackets = newCounterVecWithRegistry(
 		"sip_exporter_rtp_packets_total",
-		"Total number of RTP packets observed (correlated with SIP dialogs)", rl, reg)
+		"Total number of RTP packets observed (correlated with SIP dialogs)", legs, reg)
 	m.rtpLost = newCounterVecWithRegistry(
 		"sip_exporter_rtp_packets_lost_total",
-		"Total number of RTP packets detected as lost via sequence gaps", rl, reg)
+		"Total number of RTP packets detected as lost via sequence gaps", legs, reg)
 	m.rtpDuplicate = newCounterVecWithRegistry(
 		"sip_exporter_rtp_duplicate_packets_total",
 		"Total number of duplicate RTP packets detected (same sequence number)", rl, reg)
@@ -664,7 +667,7 @@ func (m *metrics) initRTPMetrics(reg *prometheus.Registry) {
 		Name:    "sip_exporter_rtp_jitter_milliseconds",
 		Help:    "RTP interarrival jitter in milliseconds (RFC 3550 A.8)",
 		Buckets: jitterBuckets,
-	}, rl, reg)
+	}, legs, reg)
 	m.rtpPDV = newHistogramVecWithRegistry(prometheus.HistogramOpts{
 		Name:    "sip_exporter_rtp_pdv_milliseconds",
 		Help:    "RTP Packet Delay Variation in milliseconds: raw per-packet deviation (|arrivalDelta - tsDelta|), exposing jitter spikes smoothed by rtp_jitter_milliseconds",
@@ -674,7 +677,7 @@ func (m *metrics) initRTPMetrics(reg *prometheus.Registry) {
 		Name:    "sip_exporter_rtp_mos_score",
 		Help:    "RTP MOS-LQ score 1.0-4.5 estimated via simplified ITU-T G.107 E-model",
 		Buckets: mosBuckets,
-	}, rl, reg)
+	}, legs, reg)
 	m.rtpMOSF1 = newHistogramVecWithRegistry(prometheus.HistogramOpts{
 		Name:    "sip_exporter_rtp_mos_f1",
 		Help:    "RTP MOS-LQ with strict jitter buffer (50ms), range 1.0-4.5",
@@ -706,6 +709,10 @@ func (m *metrics) initRTPMetrics(reg *prometheus.Registry) {
 		Buckets: lossDensityBuckets,
 	}, rl, reg)
 	rl3 := []string{"carrier", "ua_type", "source_country", "direction"}
+	m.rtpLegOutcomes = newCounterVecWithRegistry(
+		"sip_exporter_rtp_leg_outcomes_total",
+		"Expected RTP directions observed or missing in the final media revision of completed dialogs",
+		append(rl3, "media_leg", "result"), reg)
 	m.rtpOneWayCalls = newCounterVecWithRegistry(
 		"sip_exporter_rtp_oneway_calls_total",
 		"Completed SIP dialogs with one-way RTP inconsistent with negotiated SDP or endpoint counts", rl3, reg)
@@ -1227,9 +1234,9 @@ func (m *metrics) UpdateVQReport(carrier, uaType, sourceCountry, direction strin
 	m.vqReports.WithLabelValues(carrier, uaType, sourceCountry, direction).Inc()
 }
 
-func (m *metrics) BindRTPMetrics(carrier, uaType, codec, sourceCountry, direction string) RTPMetricser {
+func (m *metrics) BindRTPMetrics(carrier, uaType, codec, sourceCountry, direction, leg string) RTPMetricser {
 	return &boundRTPMetrics{
-		packets: m.rtpPackets.WithLabelValues(carrier, uaType, codec, sourceCountry, direction),
+		packets: m.rtpPackets.WithLabelValues(carrier, uaType, codec, sourceCountry, direction, leg),
 		pdv:     m.rtpPDV.WithLabelValues(carrier, uaType, codec, sourceCountry, direction),
 	}
 }
@@ -1242,15 +1249,15 @@ func (m *boundRTPMetrics) UpdateRTPPDV(pdvMs float64) {
 	m.pdv.Observe(pdvMs)
 }
 
-func (m *metrics) UpdateRTPPackets(carrier, uaType, codec, sourceCountry, direction string) {
-	m.rtpPackets.WithLabelValues(carrier, uaType, codec, sourceCountry, direction).Inc()
+func (m *metrics) UpdateRTPPackets(carrier, uaType, codec, sourceCountry, direction, leg string) {
+	m.rtpPackets.WithLabelValues(carrier, uaType, codec, sourceCountry, direction, leg).Inc()
 }
 
-func (m *metrics) UpdateRTPLoss(carrier, uaType, codec, sourceCountry, direction string, lost uint64) {
+func (m *metrics) UpdateRTPLoss(carrier, uaType, codec, sourceCountry, direction, leg string, lost uint64) {
 	if lost == 0 {
 		return
 	}
-	m.rtpLost.WithLabelValues(carrier, uaType, codec, sourceCountry, direction).Add(float64(lost))
+	m.rtpLost.WithLabelValues(carrier, uaType, codec, sourceCountry, direction, leg).Add(float64(lost))
 }
 
 func (m *metrics) UpdateRTPDuplicates(carrier, uaType, codec, sourceCountry, direction string) {
@@ -1261,8 +1268,8 @@ func (m *metrics) UpdateRTPOutOfOrder(carrier, uaType, codec, sourceCountry, dir
 	m.rtpOutOfOrder.WithLabelValues(carrier, uaType, codec, sourceCountry, direction).Inc()
 }
 
-func (m *metrics) UpdateRTPJitter(carrier, uaType, codec, sourceCountry, direction string, jitterMs float64) {
-	m.rtpJitter.WithLabelValues(carrier, uaType, codec, sourceCountry, direction).Observe(jitterMs)
+func (m *metrics) UpdateRTPJitter(carrier, uaType, codec, sourceCountry, direction, leg string, jitterMs float64) {
+	m.rtpJitter.WithLabelValues(carrier, uaType, codec, sourceCountry, direction, leg).Observe(jitterMs)
 }
 
 func (m *metrics) UpdateRTPPDV(carrier, uaType, codec, sourceCountry, direction string, pdvMs float64) {
@@ -1313,8 +1320,8 @@ func (m *metrics) RTPKernelTimestampMissing() {
 	m.rtpKernelTimestampMissing.Inc()
 }
 
-func (m *metrics) UpdateRTPMOS(carrier, uaType, codec, sourceCountry, direction string, mos float64) {
-	m.rtpMOS.WithLabelValues(carrier, uaType, codec, sourceCountry, direction).Observe(mos)
+func (m *metrics) UpdateRTPMOS(carrier, uaType, codec, sourceCountry, direction, leg string, mos float64) {
+	m.rtpMOS.WithLabelValues(carrier, uaType, codec, sourceCountry, direction, leg).Observe(mos)
 }
 
 func (m *metrics) UpdateRTPMOSVariants(
@@ -1350,6 +1357,14 @@ func (m *metrics) RTPAliasLearned(carrier, direction, mismatchType string) {
 
 func (m *metrics) RTPAliasReleased(carrier, direction string) {
 	m.rtpAliasActive.WithLabelValues(carrier, direction).Dec()
+}
+
+func (m *metrics) RTPLegOutcome(carrier, uaType, sourceCountry, direction, leg string, observed bool) {
+	result := "missing"
+	if observed {
+		result = "observed"
+	}
+	m.rtpLegOutcomes.WithLabelValues(carrier, uaType, sourceCountry, direction, leg, result).Inc()
 }
 
 func (m *metrics) OneWayCall(carrier, uaType, sourceCountry, direction string) {

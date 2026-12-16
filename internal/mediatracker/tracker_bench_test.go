@@ -83,6 +83,7 @@ func BenchmarkTrackerNegotiatedRTP(b *testing.B) {
 	tr := NewTracker(30 * time.Second)
 	sender, receiver := sampleLabels("call"), sampleLabels("call")
 	sender.Role, receiver.Role = RoleSender, RoleReceiver
+	sender.ReceiveLeg, receiver.ReceiveLeg = CalleeToCaller, CallerToCallee
 	tr.Register("10.0.0.1", 5004, sender)
 	tr.Register("10.0.0.2", 5006, receiver)
 	start := time.Unix(1000, 0)

@@ -12,22 +12,22 @@ import (
 	"github.com/aibudaevv/sip-exporter/internal/rtp"
 )
 
-func (m *metrics) rtpCounter(cv *prometheus.CounterVec, carrier, uaType, codec string) float64 {
+func (m *metrics) rtpCounter(cv *prometheus.CounterVec, carrier, uaType, codec string, leg ...string) float64 {
 	if cv == nil {
 		return 0
 	}
 	var d dto.Metric
-	if err := cv.WithLabelValues(carrier, uaType, codec, "", "").Write(&d); err != nil {
+	if err := cv.WithLabelValues(append([]string{carrier, uaType, codec, "", ""}, leg...)...).Write(&d); err != nil {
 		return 0
 	}
 	return d.GetCounter().GetValue()
 }
 
-func (m *metrics) rtpHist(hv *prometheus.HistogramVec, carrier, uaType, codec string) (float64, uint64) {
+func (m *metrics) rtpHist(hv *prometheus.HistogramVec, carrier, uaType, codec string, leg ...string) (float64, uint64) {
 	if hv == nil {
 		return 0, 0
 	}
-	hist, ok := hv.WithLabelValues(carrier, uaType, codec, "", "").(prometheus.Histogram)
+	hist, ok := hv.WithLabelValues(append([]string{carrier, uaType, codec, "", ""}, leg...)...).(prometheus.Histogram)
 	if !ok {
 		return 0, 0
 	}
@@ -111,7 +111,7 @@ func TestRTPMetricserIsolatesEveryLabel(t *testing.T) {
 	}
 
 	for _, tt := range tests {
-		handle := m.BindRTPMetrics(tt.labels[0], tt.labels[1], tt.labels[2], tt.labels[3], tt.labels[4])
+		handle := m.BindRTPMetrics(tt.labels[0], tt.labels[1], tt.labels[2], tt.labels[3], tt.labels[4], "unknown")
 		for range tt.packets {
 			handle.UpdateRTPPackets()
 		}
@@ -126,7 +126,9 @@ func TestRTPMetricserIsolatesEveryLabel(t *testing.T) {
 				"carrier": tt.labels[0], "ua_type": tt.labels[1], "codec": tt.labels[2],
 				"source_country": tt.labels[3], "direction": tt.labels[4],
 			}
+			labels["media_leg"] = "unknown"
 			counter := requireRTPMetric(t, families, "sip_exporter_rtp_packets_total", labels)
+			delete(labels, "media_leg")
 			require.InDelta(t, float64(tt.packets), counter.GetCounter().GetValue(), 0.001)
 			histogram := requireRTPMetric(t, families, "sip_exporter_rtp_pdv_milliseconds", labels)
 			require.Equal(t, uint64(1), histogram.GetHistogram().GetSampleCount())
@@ -139,13 +141,13 @@ func TestRTPMetricserRepeatedBindReusesExistingFamilies(t *testing.T) {
 	reg := prometheus.NewRegistry()
 	m := newMetricserWithRegistry(reg)
 	labels := [5]string{"carrier-a", "yealink", "PCMU", "US", "inbound"}
-	m.UpdateRTPPackets(labels[0], labels[1], labels[2], labels[3], labels[4])
+	m.UpdateRTPPackets(labels[0], labels[1], labels[2], labels[3], labels[4], "unknown")
 	m.UpdateRTPPDV(labels[0], labels[1], labels[2], labels[3], labels[4], 10)
 	before, err := reg.Gather()
 	require.NoError(t, err)
 
-	first := m.BindRTPMetrics(labels[0], labels[1], labels[2], labels[3], labels[4])
-	second := m.BindRTPMetrics(labels[0], labels[1], labels[2], labels[3], labels[4])
+	first := m.BindRTPMetrics(labels[0], labels[1], labels[2], labels[3], labels[4], "unknown")
+	second := m.BindRTPMetrics(labels[0], labels[1], labels[2], labels[3], labels[4], "unknown")
 	first.UpdateRTPPackets()
 	first.UpdateRTPPDV(20)
 	second.UpdateRTPPackets()
@@ -158,25 +160,43 @@ func TestRTPMetricserRepeatedBindReusesExistingFamilies(t *testing.T) {
 		"carrier": labels[0], "ua_type": labels[1], "codec": labels[2],
 		"source_country": labels[3], "direction": labels[4],
 	}
+	wantLabels["media_leg"] = "unknown"
 	counter := requireRTPMetric(t, after, "sip_exporter_rtp_packets_total", wantLabels)
+	delete(wantLabels, "media_leg")
 	require.InDelta(t, 3.0, counter.GetCounter().GetValue(), 0.001)
 	histogram := requireRTPMetric(t, after, "sip_exporter_rtp_pdv_milliseconds", wantLabels)
 	require.Equal(t, uint64(3), histogram.GetHistogram().GetSampleCount())
 	require.InDelta(t, 60.0, histogram.GetHistogram().GetSampleSum(), 0.001)
 }
 
+func TestRTPLegOutcomes(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	m := newMetricserWithRegistry(reg)
+	m.RTPLegOutcome("carrier-a", "phone", "US", "outbound", "caller_to_callee", true)
+	m.RTPLegOutcome("carrier-a", "phone", "US", "outbound", "callee_to_caller", false)
+	families, err := reg.Gather()
+	require.NoError(t, err)
+	for leg, result := range map[string]string{"caller_to_callee": "observed", "callee_to_caller": "missing"} {
+		sample := requireRTPMetric(t, families, "sip_exporter_rtp_leg_outcomes_total", map[string]string{
+			"carrier": "carrier-a", "ua_type": "phone", "source_country": "US", "direction": "outbound",
+			"media_leg": leg, "result": result,
+		})
+		require.InDelta(t, 1.0, sample.GetCounter().GetValue(), 0.001)
+	}
+}
+
 func TestRTPPacketsAndLoss(t *testing.T) {
 	m := NewTestMetricser().(*metrics)
-	m.UpdateRTPPackets("carrier-a", "yealink", "PCMU", "", "")
-	m.UpdateRTPPackets("carrier-a", "yealink", "PCMU", "", "")
-	m.UpdateRTPLoss("carrier-a", "yealink", "PCMU", "", "", 3)
+	m.UpdateRTPPackets("carrier-a", "yealink", "PCMU", "", "", "unknown")
+	m.UpdateRTPPackets("carrier-a", "yealink", "PCMU", "", "", "unknown")
+	m.UpdateRTPLoss("carrier-a", "yealink", "PCMU", "", "", "unknown", 3)
 
-	require.InDelta(t, 2.0, m.rtpCounter(m.rtpPackets, "carrier-a", "yealink", "PCMU"), 0.01)
-	require.InDelta(t, 3.0, m.rtpCounter(m.rtpLost, "carrier-a", "yealink", "PCMU"), 0.01)
+	require.InDelta(t, 2.0, m.rtpCounter(m.rtpPackets, "carrier-a", "yealink", "PCMU", "unknown"), 0.01)
+	require.InDelta(t, 3.0, m.rtpCounter(m.rtpLost, "carrier-a", "yealink", "PCMU", "unknown"), 0.01)
 
 	// zero loss is a no-op (no Add(0))
-	m.UpdateRTPLoss("carrier-a", "yealink", "PCMU", "", "", 0)
-	require.InDelta(t, 3.0, m.rtpCounter(m.rtpLost, "carrier-a", "yealink", "PCMU"), 0.01)
+	m.UpdateRTPLoss("carrier-a", "yealink", "PCMU", "", "", "unknown", 0)
+	require.InDelta(t, 3.0, m.rtpCounter(m.rtpLost, "carrier-a", "yealink", "PCMU", "unknown"), 0.01)
 }
 
 func TestRTPDuplicates(t *testing.T) {
@@ -228,7 +248,7 @@ func TestRTPQualityWithFivePercentLoss(t *testing.T) {
 
 	reg := prometheus.NewRegistry()
 	m := newMetricserWithRegistry(reg)
-	m.UpdateRTPMOS(s.Carrier, s.UAType, s.Codec, s.SourceCountry, s.Direction, s.MOS)
+	m.UpdateRTPMOS(s.Carrier, s.UAType, s.Codec, s.SourceCountry, s.Direction, s.Leg.String(), s.MOS)
 	m.UpdateRTPMOSVariants(s.Carrier, s.UAType, s.Codec, s.SourceCountry, s.Direction, s.MOSF1, s.MOSF2, s.MOSAdaptive)
 	m.UpdateRTPRFactor(s.Carrier, s.UAType, s.Codec, s.SourceCountry, s.Direction, s.RFactor)
 	families, err := reg.Gather()
@@ -248,6 +268,10 @@ func TestRTPQualityWithFivePercentLoss(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			if tt.name == "sip_exporter_rtp_mos_score" {
+				labels["media_leg"] = "unknown"
+				defer delete(labels, "media_leg")
+			}
 			h := requireRTPMetric(t, families, tt.name, labels).GetHistogram()
 			require.Equal(t, uint64(1), h.GetSampleCount())
 			require.InDelta(t, tt.want, h.GetSampleSum(), 0.0001)
@@ -257,15 +281,15 @@ func TestRTPQualityWithFivePercentLoss(t *testing.T) {
 
 func TestRTPJitterAndMOS(t *testing.T) {
 	m := NewTestMetricser().(*metrics)
-	m.UpdateRTPJitter("carrier-a", "yealink", "PCMU", "", "", 5.5)
-	m.UpdateRTPJitter("carrier-a", "yealink", "PCMU", "", "", 10.5)
+	m.UpdateRTPJitter("carrier-a", "yealink", "PCMU", "", "", "unknown", 5.5)
+	m.UpdateRTPJitter("carrier-a", "yealink", "PCMU", "", "", "unknown", 10.5)
 
-	sum, count := m.rtpHist(m.rtpJitter, "carrier-a", "yealink", "PCMU")
+	sum, count := m.rtpHist(m.rtpJitter, "carrier-a", "yealink", "PCMU", "unknown")
 	require.InDelta(t, 16.0, sum, 0.01)
 	require.Equal(t, uint64(2), count)
 
-	m.UpdateRTPMOS("carrier-a", "yealink", "PCMU", "", "", 4.1)
-	msum, mcount := m.rtpHist(m.rtpMOS, "carrier-a", "yealink", "PCMU")
+	m.UpdateRTPMOS("carrier-a", "yealink", "PCMU", "", "", "unknown", 4.1)
+	msum, mcount := m.rtpHist(m.rtpMOS, "carrier-a", "yealink", "PCMU", "unknown")
 	require.InDelta(t, 4.1, msum, 0.01)
 	require.Equal(t, uint64(1), mcount)
 }

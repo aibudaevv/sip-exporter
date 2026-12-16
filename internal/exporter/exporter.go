@@ -188,6 +188,7 @@ type (
 		callID   string
 	}
 	rtpMetricLabels struct {
+		leg           mediatracker.MediaLeg
 		carrier       string
 		uaType        string
 		codec         string
@@ -1335,14 +1336,14 @@ func (e *exporter) handleRTP(
 
 func (e *exporter) rtpMetricHandle(res mediatracker.ObserveResult) service.RTPMetricser {
 	labels := rtpMetricLabels{
-		carrier: res.Carrier, uaType: res.UAType, codec: res.Codec,
+		leg: res.Leg, carrier: res.Carrier, uaType: res.UAType, codec: res.Codec,
 		sourceCountry: res.SourceCountry, direction: res.Direction,
 	}
 	if handle, ok := e.rtpMetricHandles[labels]; ok {
 		return handle
 	}
 	handle := e.services.metricser.BindRTPMetrics(
-		labels.carrier, labels.uaType, labels.codec, labels.sourceCountry, labels.direction,
+		labels.carrier, labels.uaType, labels.codec, labels.sourceCountry, labels.direction, labels.leg.String(),
 	)
 	if e.rtpMetricHandles == nil {
 		e.rtpMetricHandles = make(map[rtpMetricLabels]service.RTPMetricser)
@@ -1408,7 +1409,7 @@ func (e *exporter) handleRTPIPv4(
 	}
 	if res.Lost > 0 {
 		e.services.metricser.UpdateRTPLoss(
-			res.Carrier, res.UAType, res.Codec, res.SourceCountry, res.Direction, res.Lost,
+			res.Carrier, res.UAType, res.Codec, res.SourceCountry, res.Direction, res.Leg.String(), res.Lost,
 		)
 	}
 	return "", nil
@@ -1425,8 +1426,11 @@ func (e *exporter) updateRTPMetrics() {
 	type aggKey struct{ carrier, uaType, codec, sourceCountry, direction string }
 	tmp := make(map[aggKey]int)
 	for _, s := range stats {
-		e.services.metricser.UpdateRTPJitter(s.Carrier, s.UAType, s.Codec, s.SourceCountry, s.Direction, s.JitterMs)
-		e.services.metricser.UpdateRTPMOS(s.Carrier, s.UAType, s.Codec, s.SourceCountry, s.Direction, s.MOS)
+		leg := s.Leg.String()
+		e.services.metricser.UpdateRTPJitter(
+			s.Carrier, s.UAType, s.Codec, s.SourceCountry, s.Direction, leg, s.JitterMs,
+		)
+		e.services.metricser.UpdateRTPMOS(s.Carrier, s.UAType, s.Codec, s.SourceCountry, s.Direction, leg, s.MOS)
 		e.services.metricser.UpdateRTPMOSVariants(
 			s.Carrier, s.UAType, s.Codec, s.SourceCountry, s.Direction,
 			s.MOSF1, s.MOSF2, s.MOSAdaptive,
@@ -1458,6 +1462,12 @@ func (e *exporter) handleRTPDialogResult(
 	r mediatracker.RTPDialogResult,
 	carrier, uaType, sourceCountry, direction string,
 ) {
+	for _, leg := range [...]mediatracker.MediaLeg{mediatracker.CallerToCallee, mediatracker.CalleeToCaller} {
+		if r.ExpectedLegs&leg != 0 {
+			observed := r.ObservedLegs&leg != 0
+			e.services.metricser.RTPLegOutcome(carrier, uaType, sourceCountry, direction, leg.String(), observed)
+		}
+	}
 	if r.MediaExpected && !r.RTPObserved {
 		e.services.metricser.MissingRTP(carrier, uaType, sourceCountry, direction)
 	}
@@ -1716,13 +1726,17 @@ func (e *exporter) handleInvite200OK(
 	expiresAt := time.Now().Add(time.Duration(expires) * time.Second)
 
 	callID := string(packet.CallID)
+	callerTag := string(packet.From.Tag)
 	if isReinvite {
 		zap.L().Debug("refresh sip dialog (re-INVITE)",
 			zap.String("session", dialogID),
 			zap.Int("expires_sec", expires))
-		if !e.services.dialoger.Refresh(dialogID, expiresAt) {
+		dialog, ok := e.services.dialoger.Refresh(dialogID, expiresAt)
+		if !ok {
 			return nil
 		}
+		callerTag = dialog.CallerTag
+		carrier, uaType, sourceCountry, direction = dialog.Carrier, dialog.UAType, dialog.SourceCountry, dialog.Direction
 	} else {
 		zap.L().Debug("create sip dialog",
 			zap.String("session", dialogID),
@@ -1730,6 +1744,7 @@ func (e *exporter) handleInvite200OK(
 		destinationCountry := e.resolveDestinationCountry(packet.To.User)
 		e.services.dialoger.Create(service.DialogParams{
 			DialogID:           dialogID,
+			CallerTag:          callerTag,
 			ExpiresAt:          expiresAt,
 			CreatedAt:          time.Now(),
 			Carrier:            carrier,
@@ -1741,8 +1756,7 @@ func (e *exporter) handleInvite200OK(
 		})
 	}
 
-	// Register RTP media endpoints for correlation: the caller side from the
-	// cached INVITE SDP offer, the callee side from this 200 OK SDP answer.
+	// A re-INVITE may originate from either side of the initial dialog.
 	labels := mediatracker.MediaLabels{
 		Carrier: carrier, UAType: uaType, SourceCountry: sourceCountry, CallID: callID, Direction: direction,
 	}
@@ -1755,15 +1769,7 @@ func (e *exporter) handleInvite200OK(
 		answerSDP = packet.Body
 	}
 	offer, answer, mode := sdp.Negotiate(offerSDP, answerSDP)
-	offerLabels, answerLabels := labels, labels
-	switch mode {
-	case sdp.SendOnly:
-		offerLabels.Role, answerLabels.Role = mediatracker.RoleSender, mediatracker.RoleReceiver
-	case sdp.RecvOnly:
-		offerLabels.Role, answerLabels.Role = mediatracker.RoleReceiver, mediatracker.RoleSender
-	case sdp.SendRecv, sdp.Inactive, sdp.Unknown:
-		// No unidirectional role to assign.
-	}
+	offerLabels, answerLabels := mediaPairLabels(labels, mode, callerTag, packet.From.Tag, packet.To.Tag)
 
 	e.mediaLifecycleMu.Lock()
 	defer e.mediaLifecycleMu.Unlock()
@@ -1794,6 +1800,29 @@ func (e *exporter) handleInvite200OK(
 		}, gate, answerSRTP)
 	}
 	return nil
+}
+
+func mediaPairLabels(
+	labels mediatracker.MediaLabels, mode sdp.Direction, callerTag string, fromTag, toTag []byte,
+) (mediatracker.MediaLabels, mediatracker.MediaLabels) {
+	offerLabels, answerLabels := labels, labels
+	if mode != sdp.Unknown && mode != sdp.Inactive && !bytes.Equal(fromTag, toTag) {
+		switch callerTag {
+		case string(fromTag):
+			offerLabels.ReceiveLeg, answerLabels.ReceiveLeg = mediatracker.CalleeToCaller, mediatracker.CallerToCallee
+		case string(toTag):
+			offerLabels.ReceiveLeg, answerLabels.ReceiveLeg = mediatracker.CallerToCallee, mediatracker.CalleeToCaller
+		}
+	}
+	switch mode {
+	case sdp.SendOnly:
+		offerLabels.Role, answerLabels.Role = mediatracker.RoleSender, mediatracker.RoleReceiver
+	case sdp.RecvOnly:
+		offerLabels.Role, answerLabels.Role = mediatracker.RoleReceiver, mediatracker.RoleSender
+	case sdp.SendRecv, sdp.Inactive, sdp.Unknown:
+		// No unidirectional role to assign.
+	}
+	return offerLabels, answerLabels
 }
 
 func fasEndpoints(endpoints []mediatracker.MediaEndpoint) []fasEndpoint {

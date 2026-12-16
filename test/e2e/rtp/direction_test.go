@@ -63,20 +63,21 @@ func TestRTPNegotiatedDirection(t *testing.T) {
 	)
 	type revision struct{ offer, answer string }
 	tests := []struct {
-		name        string
-		revisions   []revision
-		reverse     bool
-		wantPackets int
-		wantOneWay  float64
+		name              string
+		revisions         []revision
+		reverse           bool
+		wantPackets       int
+		wantOneWay        float64
+		forward, backward string
 	}{
-		{"sendonly_recvonly", []revision{{send, recv}}, false, packetCount, 0},
-		{"recvonly_sendonly", []revision{{recv, send}}, true, packetCount, 0},
-		{"sendrecv_recvonly", []revision{{"", recv}}, false, packetCount, 0},
-		{"unexpected_reverse_rtp", []revision{{send, recv}}, true, packetCount, 1},
-		{"sendrecv_missing_reverse", []revision{{}}, false, packetCount, 1},
-		{"hold_music", []revision{{}, {send, recv}}, false, packetCount, 0},
-		{"resume_missing_reverse", []revision{{send, recv}, {}}, false, packetCount, 1},
-		{"inactive", []revision{{"", inactive}}, false, 0, 0},
+		{"sendonly_recvonly", []revision{{send, recv}}, false, packetCount, 0, "observed", ""},
+		{"recvonly_sendonly", []revision{{recv, send}}, true, packetCount, 0, "", "observed"},
+		{"sendrecv_recvonly", []revision{{"", recv}}, false, packetCount, 0, "observed", ""},
+		{"unexpected_reverse_rtp", []revision{{send, recv}}, true, packetCount, 1, "missing", ""},
+		{"sendrecv_missing_reverse", []revision{{}}, false, packetCount, 1, "observed", "missing"},
+		{"hold_music", []revision{{}, {send, recv}}, false, packetCount, 0, "observed", ""},
+		{"resume_missing_reverse", []revision{{send, recv}, {}}, false, packetCount, 1, "observed", "missing"},
+		{"inactive", []revision{{"", inactive}}, false, 0, 0, "", ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -131,6 +132,16 @@ func TestRTPNegotiatedDirection(t *testing.T) {
 			if tt.wantPackets == 0 {
 				requireRTPPacketCount(t, endpoint, 0)
 			}
+			const outcomes = "sip_exporter_rtp_leg_outcomes_total"
+			expected := 0
+			for leg, result := range map[string]string{"caller_to_callee": tt.forward, "callee_to_caller": tt.backward} {
+				if result != "" {
+					expected++
+					filter := append([]string{`media_leg="` + leg + `"`, `result="` + result + `"`}, labels...)
+					waitForMetrics(t, endpoint, metricExpectation{outcomes, 1, filter})
+				}
+			}
+			require.Len(t, readMetricSamples(t, endpoint, outcomes), expected)
 			const oneWay = "sip_exporter_rtp_oneway_calls_total"
 			if tt.wantOneWay == 0 {
 				require.False(t, metricLineExists(t, endpoint, oneWay))

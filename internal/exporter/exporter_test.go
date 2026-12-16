@@ -125,7 +125,7 @@ type mockMetricser struct {
 	rtpPDVCalls                    int
 	rtpPDVValue                    float64
 	rtpBindCalls                   int
-	rtpBindLabels                  [][5]string
+	rtpBindLabels                  [][6]string
 	rtpLossCalls                   int
 	rtpLossValue                   uint64
 	rtpDuplicateCalls              int
@@ -320,16 +320,16 @@ func (m *mockMetricser) UpdateVQReport(carrier string, uaType string, _, _ strin
 }
 
 func (m *mockMetricser) BindRTPMetrics(
-	carrier, uaType, codec, sourceCountry, direction string,
+	carrier, uaType, codec, sourceCountry, direction, leg string,
 ) service.RTPMetricser {
 	m.rtpBindCalls++
-	m.rtpBindLabels = append(m.rtpBindLabels, [5]string{carrier, uaType, codec, sourceCountry, direction})
+	m.rtpBindLabels = append(m.rtpBindLabels, [6]string{carrier, uaType, codec, sourceCountry, direction, leg})
 	return &mockRTPMetricser{metricser: m}
 }
-func (m *mockMetricser) UpdateRTPPackets(_, _, _, _, _ string) {
+func (m *mockMetricser) UpdateRTPPackets(_, _, _, _, _, _ string) {
 	m.rtpPacketsCalls++
 }
-func (m *mockMetricser) UpdateRTPLoss(_, _, _, _, _ string, lost uint64) {
+func (m *mockMetricser) UpdateRTPLoss(_, _, _, _, _, _ string, lost uint64) {
 	m.rtpLossCalls++
 	m.rtpLossValue = lost
 }
@@ -339,12 +339,12 @@ func (m *mockMetricser) UpdateRTPDuplicates(_, _, _, _, _ string) {
 func (m *mockMetricser) UpdateRTPOutOfOrder(_, _, _, _, _ string) {
 	m.rtpOutOfOrderCalls++
 }
-func (m *mockMetricser) UpdateRTPJitter(string, string, string, string, string, float64) {}
+func (m *mockMetricser) UpdateRTPJitter(string, string, string, string, string, string, float64) {}
 func (m *mockMetricser) UpdateRTPPDV(_, _, _, _, _ string, pdvMs float64) {
 	m.rtpPDVCalls++
 	m.rtpPDVValue = pdvMs
 }
-func (m *mockMetricser) UpdateRTPMOS(string, string, string, string, string, float64) {}
+func (m *mockMetricser) UpdateRTPMOS(string, string, string, string, string, string, float64) {}
 func (m *mockMetricser) UpdateRTPMOSVariants(string, string, string, string, string, float64, float64, float64) {
 }
 func (m *mockMetricser) UpdateRTPRFactor(string, string, string, string, string, float64) {}
@@ -362,8 +362,9 @@ func (m *mockMetricser) RTPAliasReleased(carrier, direction string) {
 	m.rtpAliasCarrier = carrier
 	m.rtpAliasDirection = direction
 }
-func (m *mockMetricser) OneWayCall(string, string, string, string) { m.oneWayCalls++ }
-func (m *mockMetricser) MissingRTP(string, string, string, string) { m.missingRTPCalls++ }
+func (m *mockMetricser) RTPLegOutcome(string, string, string, string, string, bool) {}
+func (m *mockMetricser) OneWayCall(string, string, string, string)                  { m.oneWayCalls++ }
+func (m *mockMetricser) MissingRTP(string, string, string, string)                  { m.missingRTPCalls++ }
 
 func (m *mockMetricser) UpdateRTCPJitter(_, _, _, _, _ string, jitterMs float64) {
 	m.rtcpJitterCalls++
@@ -395,6 +396,7 @@ func (m *mockMetricser) RTPKernelTimestampMissing() {
 }
 
 type dialogCreateArgs struct {
+	params             service.DialogParams
 	expiresAt          time.Time
 	createdAt          time.Time
 	carrier            string
@@ -413,6 +415,7 @@ func (m *mockDialoger) Create(p service.DialogParams) {
 		m.created = make(map[string]dialogCreateArgs)
 	}
 	m.created[p.DialogID] = dialogCreateArgs{
+		params:             p,
 		expiresAt:          p.ExpiresAt,
 		createdAt:          p.CreatedAt,
 		carrier:            p.Carrier,
@@ -440,13 +443,13 @@ func (m *mockDialoger) HasActiveDialog(dialogID string) bool {
 	return ok
 }
 
-func (m *mockDialoger) Refresh(dialogID string, expiresAt time.Time) bool {
+func (m *mockDialoger) Refresh(dialogID string, expiresAt time.Time) (service.DialogParams, bool) {
 	if args, ok := m.created[dialogID]; ok {
 		args.expiresAt = expiresAt
 		m.created[dialogID] = args
-		return true
+		return args.params, true
 	}
-	return false
+	return service.DialogParams{}, false
 }
 
 func (m *mockDialoger) Size() int {
@@ -5179,16 +5182,19 @@ func (m *carrierTrackingMetricser) UpdateVQReport(carrier, uaType, _, _ string, 
 	m.vqReports = append(m.vqReports, carrierCall{carrier: carrier, uaType: uaType})
 }
 
-func (m *carrierTrackingMetricser) BindRTPMetrics(string, string, string, string, string) service.RTPMetricser {
+func (m *carrierTrackingMetricser) BindRTPMetrics(string, string, string, string, string, string) service.RTPMetricser {
 	return nil
 }
-func (m *carrierTrackingMetricser) UpdateRTPPackets(string, string, string, string, string)         {}
-func (m *carrierTrackingMetricser) UpdateRTPLoss(string, string, string, string, string, uint64)    {}
-func (m *carrierTrackingMetricser) UpdateRTPDuplicates(string, string, string, string, string)      {}
-func (m *carrierTrackingMetricser) UpdateRTPOutOfOrder(string, string, string, string, string)      {}
-func (m *carrierTrackingMetricser) UpdateRTPJitter(string, string, string, string, string, float64) {}
-func (m *carrierTrackingMetricser) UpdateRTPPDV(string, string, string, string, string, float64)    {}
-func (m *carrierTrackingMetricser) UpdateRTPMOS(string, string, string, string, string, float64)    {}
+func (m *carrierTrackingMetricser) UpdateRTPPackets(string, string, string, string, string, string) {}
+func (m *carrierTrackingMetricser) UpdateRTPLoss(string, string, string, string, string, string, uint64) {
+}
+func (m *carrierTrackingMetricser) UpdateRTPDuplicates(string, string, string, string, string) {}
+func (m *carrierTrackingMetricser) UpdateRTPOutOfOrder(string, string, string, string, string) {}
+func (m *carrierTrackingMetricser) UpdateRTPJitter(string, string, string, string, string, string, float64) {
+}
+func (m *carrierTrackingMetricser) UpdateRTPPDV(string, string, string, string, string, float64) {}
+func (m *carrierTrackingMetricser) UpdateRTPMOS(string, string, string, string, string, string, float64) {
+}
 func (m *carrierTrackingMetricser) UpdateRTPMOSVariants(
 	string, string, string, string, string, float64, float64, float64,
 ) {
@@ -5197,11 +5203,12 @@ func (m *carrierTrackingMetricser) UpdateRTPRFactor(string, string, string, stri
 }
 func (m *carrierTrackingMetricser) UpdateRTPLossDistribution(string, string, string, string, string, float64, float64) {
 }
-func (m *carrierTrackingMetricser) UpdateRTPActiveStreams(_ []service.LabeledCount) {}
-func (m *carrierTrackingMetricser) RTPAliasLearned(string, string, string)          {}
-func (m *carrierTrackingMetricser) RTPAliasReleased(string, string)                 {}
-func (m *carrierTrackingMetricser) OneWayCall(string, string, string, string)       {}
-func (m *carrierTrackingMetricser) MissingRTP(string, string, string, string)       {}
+func (m *carrierTrackingMetricser) UpdateRTPActiveStreams(_ []service.LabeledCount)            {}
+func (m *carrierTrackingMetricser) RTPAliasLearned(string, string, string)                     {}
+func (m *carrierTrackingMetricser) RTPAliasReleased(string, string)                            {}
+func (m *carrierTrackingMetricser) RTPLegOutcome(string, string, string, string, string, bool) {}
+func (m *carrierTrackingMetricser) OneWayCall(string, string, string, string)                  {}
+func (m *carrierTrackingMetricser) MissingRTP(string, string, string, string)                  {}
 
 func (m *carrierTrackingMetricser) UpdateRTCPJitter(string, string, string, string, string, float64) {
 }

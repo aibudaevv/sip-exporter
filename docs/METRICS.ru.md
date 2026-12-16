@@ -64,7 +64,9 @@ SIP-метрики используют многоуровневую модел�
 > | **Базовый SIP** | SIP-запросы и status-ответы, SER/SEER/ISA/SCR/ASR/NER, SDC/ISS, RRD/SPD/TTR/PDD/ORD/LRD/PBD, VQ-отчёты, sessions, здоровье регистраций (`register_success_total`, `register_success_ratio`, `active_registrations`) | `carrier, ua_type, source_country, direction` |
 > | **Ошибки рег.** | `register_failure_total` | `carrier, ua_type, source_country, direction, code` |
 > | **Ретрансляции** | `sip_retransmission_total` | `carrier, ua_type, source_country, direction, method` |
-> | **RTP** | `rtp_packets_total`, `rtp_packets_lost_total`, `rtp_duplicate_packets_total`, `rtp_out_of_order_total`, `rtp_jitter_milliseconds`, `rtp_pdv_milliseconds`, `rtp_mos_score`, `rtp_mos_f1`, `rtp_mos_f2`, `rtp_mos_adaptive`, `rtp_r_factor`, `rtp_burst_loss_density`, `rtp_gap_loss_density`, `rtp_active_streams` | `carrier, ua_type, codec, source_country, direction` |
+> | **RTP** | `rtp_duplicate_packets_total`, `rtp_out_of_order_total`, `rtp_pdv_milliseconds`, `rtp_mos_f1`, `rtp_mos_f2`, `rtp_mos_adaptive`, `rtp_r_factor`, `rtp_burst_loss_density`, `rtp_gap_loss_density`, `rtp_active_streams` | `carrier, ua_type, codec, source_country, direction` |
+> | **RTP media leg** | `rtp_packets_total`, `rtp_packets_lost_total`, `rtp_jitter_milliseconds`, `rtp_mos_score` | `carrier, ua_type, codec, source_country, direction, media_leg` |
+> | **RTP presence** | `rtp_leg_outcomes_total` | `carrier, ua_type, source_country, direction, media_leg, result` |
 > | **RTP dialog** | `rtp_oneway_calls_total`, `sessions_missing_rtp_total` | `carrier, ua_type, source_country, direction` |
 > | **Обучение RTP alias** | `rtp_endpoint_mismatch_total` | `carrier, direction, type` |
 > | **Активные RTP alias** | `rtp_alias_active` | `carrier, direction` |
@@ -848,19 +850,48 @@ RTP без коррелированного диалога отбрасывае�
 
 `{carrier="...",ua_type="...",codec="...",source_country="..."}` — `codec` — это имя payload type из SDP `a=rtpmap` (напр. `PCMU`, `PCMA`, `opus`) со статичной fallback-таблицей (RFC 3551). `source_country` наследуется от SIP-диалога (разрешается в момент INVITE).
 
-`sip_exporter_rtp_packets_total{carrier,ua_type,codec,source_country,direction}` *(counter)*: RTP-пакеты, принятые учётом последовательности связанного потока. Дубликаты и пакеты вне порядка учитываются отдельно и не увеличивают этот счётчик. Это не общее число UDP-пакетов на интерфейсе.
+### Направление RTP и наличие потока
 
-`sip_exporter_rtp_packets_lost_total{carrier,ua_type,codec,source_country,direction}` *(counter)*: пакеты, обнаруженные как потерянные по разрывам sequence number в RTP.
+`direction` описывает направление SIP-вызова. Метка `media_leg` показывает, куда идёт RTP
+относительно исходного INVITE. `caller_to_callee` означает передачу от вызывающей стороны
+к вызываемой, `callee_to_caller` — в обратную сторону. Роли сохраняются при re-INVITE
+от любой стороны. Соответствие этих ролей абоненту и оператору зависит от топологии.
+
+При совпадении по адресу назначения экспортёр определяет получателя, при совпадении только
+по источнику — отправителя. Изученный alias наследует сторону SDP. При неоднозначном SDP,
+общих эндпоинтах или конфликте направлений одного потока метка получает значение `unknown`.
+Ранее экспортированные данные сохраняются.
+
+`sip_exporter_rtp_leg_outcomes_total{carrier,ua_type,source_country,direction,media_leg,result}` *(counter)*
+учитывает каждое ожидаемое направление один раз при BYE 200 OK или истечении диалога.
+`result="observed"` означает, что в последней медиаревизии сенсор видел хотя бы один пакет
+RTP этого направления, даже если поток уже истёк по TTL. Иначе результат равен `missing`.
+При `sendrecv` без RTP счётчик регистрирует два пропуска. При согласованной односторонней
+передаче учитывается только разрешённое направление. Неактивные, отклонённые и неоднозначные
+ревизии исключены. Наличие RTP само по себе не подтверждает слышимость речи.
+
+Таблица **RTP Quality by Media Direction** показывает потери, p95 джиттера, средний MOS
+и долю `observed` среди всех результатов по каждому направлению за выбранное окно.
+Без завершённых вызовов для расчёта этой доли нет данных.
+После обновления четыре семейства метрик качества могут иметь до трёх серий на каждую
+прежнюю серию. Для общих графиков суммируйте `rate` без группировки по `media_leg`.
+Таблица направлений исключает старые серии без этой метки.
+
+### Метрики RTP-потоков
+
+`sip_exporter_rtp_packets_total{carrier,ua_type,codec,source_country,direction,media_leg}` *(counter)*: RTP-пакеты, принятые учётом последовательности связанного потока. Дубликаты и пакеты вне порядка учитываются отдельно и не увеличивают этот счётчик. Это не общее число UDP-пакетов на интерфейсе.
+
+`sip_exporter_rtp_packets_lost_total{carrier,ua_type,codec,source_country,direction,media_leg}` *(counter)*: пакеты, обнаруженные как потерянные по разрывам sequence number в RTP.
 
 `sip_exporter_rtp_duplicate_packets_total{carrier,ua_type,codec,source_country,direction}` *(counter)*: дубликаты RTP-пакетов (тот же sequence number, что у предыдущего — ретрансляция или медиа-петля).
 
 `sip_exporter_rtp_out_of_order_total{carrier,ua_type,codec,source_country,direction}` *(counter)*: обнаруженные out-of-order RTP-пакеты (sequence number меньше maxSeq, не дубликат). Высокие значения указывают на сетевые перестановки, которые могут переполнить jitter-буферы.
 
-`sip_exporter_rtp_jitter_milliseconds{carrier,ua_type,codec,source_country,direction}` *(histogram, бакеты 0.1..500 мс)*: сглаженный interarrival jitter (RFC 3550 A.8).
+`sip_exporter_rtp_jitter_milliseconds{carrier,ua_type,codec,source_country,direction,media_leg}` *(histogram, бакеты 0.1..500 мс)*: сглаженный interarrival jitter (RFC 3550 A.8).
 
 `sip_exporter_rtp_pdv_milliseconds{carrier,ua_type,codec,source_country,direction}` *(histogram, бакеты 1..500 мс)*: несглаженное отклонение межпакетных интервалов `|arrivalDelta − tsDelta|`. В отличие от сглаженного jitter, отражает отдельные всплески задержки. Учитываются пакеты, продвигающие последовательность; дубликаты, пакеты вне порядка и первый пакет потока не дают наблюдения PDV. Время прибытия берётся из метаданных ядра (в текущей ветке — TPACKET_V3); отсутствие отметки увеличивает `rtp_kernel_timestamp_missing_total`. Разности интервалов устраняют постоянное смещение часов, но не различие их частот. `direction` относится к SIP-диалогу: распределения двух направлений RTP объединяются, поэтому отдельно оценить асимметрию по этой гистограмме нельзя.
 
-`sip_exporter_rtp_mos_score{carrier,ua_type,codec,source_country,direction}` *(histogram, бакеты 1.0..5.0)*: MOS-LQ, оценённый по ITU-T G.107 E-model с предположением jitter-буфера 60 мс.
+`sip_exporter_rtp_mos_score{carrier,ua_type,codec,source_country,direction,media_leg}` *(histogram, бакеты 1.0..5.0)*: MOS-LQ, оценённый по ITU-T G.107 E-model с предположением jitter-буфера 60 мс.
 
 `sip_exporter_rtp_mos_f1{carrier,ua_type,codec,source_country,direction}` *(histogram, бакеты 1.0..5.0)*: MOS-LQ со строгим jitter-буфером (50 мс) — моделирует низколатентные эндпоинты с меньшей толерантностью к jitter.
 
