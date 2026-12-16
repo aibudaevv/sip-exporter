@@ -1946,7 +1946,7 @@
             }
           ],
           "title": "One-Way Audio Calls/s",
-          "description": "Completed dialogs with two registered media endpoints but RTP observed in only one direction. Validate capture drops and SDP visibility before assigning the fault to an endpoint or carrier.",
+          "description": "Completed dialogs with unexpected RTP in only one direction. Agreed one-way SDP traffic is excluded. With uncertain direction, at least two registered media endpoints and RTP on exactly one trigger the counter. Validate capture drops and SDP visibility before assigning the fault to an endpoint or carrier.",
           "type": "stat"
         },
         {
@@ -2007,7 +2007,7 @@
             }
           ],
           "title": "One-Way Audio Calls %",
-          "description": "Completed dialogs with two registered media endpoints but RTP observed in only one direction. Validate capture drops and SDP visibility before assigning the fault to an endpoint or carrier.",
+          "description": "Completed dialogs with unexpected RTP in only one direction. Agreed one-way SDP traffic is excluded. With uncertain direction, at least two registered media endpoints and RTP on exactly one trigger the counter. Validate capture drops and SDP visibility before assigning the fault to an endpoint or carrier.",
           "type": "stat"
         },
         {

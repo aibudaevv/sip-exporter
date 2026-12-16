@@ -49,21 +49,32 @@ func fetchMetricsBody(t *testing.T, endpoint string) []byte {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint+"/metrics", nil)
-	require.NoError(t, err)
-	resp, err := http.DefaultClient.Do(req)
-	require.NoError(t, err)
-	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
+	body, err := requestMetrics(ctx, endpoint)
 	require.NoError(t, err)
 	return body
 }
 
+func requestMetrics(ctx context.Context, endpoint string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint+"/metrics", nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	return io.ReadAll(resp.Body)
+}
+
 func readMetricSamples(t *testing.T, endpoint, metricName string) []metricSample {
 	t.Helper()
+	return parseMetricSamples(fetchMetricsBody(t, endpoint), metricName)
+}
 
+func parseMetricSamples(body []byte, metricName string) []metricSample {
 	var samples []metricSample
-	for _, line := range strings.Split(string(fetchMetricsBody(t, endpoint)), "\n") {
+	for _, line := range strings.Split(string(body), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
@@ -234,6 +245,57 @@ func singleMetricValue(samples []metricSample) (float64, error) {
 		return 0, fmt.Errorf("expected exactly one metric sample, got %d", len(samples))
 	}
 	return samples[0].value, nil
+}
+
+type metricExpectation struct {
+	name   string
+	want   float64
+	labels []string
+}
+
+// Check all series in one scrape on the test goroutine. The same deadline
+// bounds both the polling loop and every in-flight HTTP request.
+func waitForMetrics(t *testing.T, endpoint string, metrics ...metricExpectation) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+
+	last := make([]string, len(metrics))
+	for i, m := range metrics {
+		last[i] = fmt.Sprintf("%s%v want %g, no sample yet", m.name, m.labels, m.want)
+	}
+	for {
+		body, err := requestMetrics(ctx, endpoint)
+		if err != nil {
+			t.Fatalf("waiting for metrics: %v (%s)", err, strings.Join(last, ", "))
+		}
+		matched := true
+		for i, m := range metrics {
+			filter, ok := parseMetricLabels(strings.Join(m.labels, ","))
+			require.True(t, ok, "invalid label filters %q", m.labels)
+			samples := metricSamplesWithLabels(parseMetricSamples(body, m.name), filter)
+			got := "missing"
+			if len(samples) > 0 {
+				value, err := singleMetricValue(samples)
+				require.NoError(t, err, "read metric %s with labels %q", m.name, m.labels)
+				got = fmt.Sprintf("%g", value)
+				matched = matched && value == m.want
+			} else {
+				matched = false
+			}
+			last[i] = fmt.Sprintf("%s%v want %g, got %s", m.name, m.labels, m.want, got)
+		}
+		if matched {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("waiting for metrics: %v (%s)", ctx.Err(), strings.Join(last, ", "))
+		case <-ticker.C:
+		}
+	}
 }
 
 func metricExists(t *testing.T, endpoint, name string) bool {

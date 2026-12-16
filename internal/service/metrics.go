@@ -708,7 +708,7 @@ func (m *metrics) initRTPMetrics(reg *prometheus.Registry) {
 	rl3 := []string{"carrier", "ua_type", "source_country", "direction"}
 	m.rtpOneWayCalls = newCounterVecWithRegistry(
 		"sip_exporter_rtp_oneway_calls_total",
-		"SIP dialogs where RTP was observed in only one direction (one-way audio)", rl3, reg)
+		"Completed SIP dialogs with one-way RTP inconsistent with negotiated SDP or endpoint counts", rl3, reg)
 	m.sessionsMissingRTP = newCounterVecWithRegistry(
 		"sip_exporter_sessions_missing_rtp_total",
 		"SIP dialogs with SDP but no RTP observed at all", rl3, reg)

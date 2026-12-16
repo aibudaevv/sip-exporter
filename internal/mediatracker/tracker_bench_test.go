@@ -2,6 +2,7 @@ package mediatracker
 
 import (
 	"fmt"
+	"strconv"
 	"testing"
 	"time"
 
@@ -75,5 +76,62 @@ func benchmarkSnapshot(b *testing.B, codecs []string) {
 	b.ReportAllocs()
 	for b.Loop() {
 		_ = tr.Snapshot()
+	}
+}
+
+func BenchmarkTrackerNegotiatedRTP(b *testing.B) {
+	tr := NewTracker(30 * time.Second)
+	sender, receiver := sampleLabels("call"), sampleLabels("call")
+	sender.Role, receiver.Role = RoleSender, RoleReceiver
+	tr.Register("10.0.0.1", 5004, sender)
+	tr.Register("10.0.0.2", 5006, receiver)
+	start := time.Unix(1000, 0)
+	h := newHeader(1, 160)
+	tr.Observe("10.0.0.1", 5004, "10.0.0.2", 5006, h, start)
+	b.ReportAllocs()
+	for b.Loop() {
+		h.SequenceNumber++
+		h.Timestamp += 160
+		start = start.Add(20 * time.Millisecond)
+		tr.Observe("10.0.0.1", 5004, "10.0.0.2", 5006, h, start)
+	}
+}
+
+func BenchmarkTrackerOwnershipChanges(b *testing.B) {
+	for _, tt := range []struct{ name, target string }{{"unique", "10.0.0.4"}, {"shared", "10.0.0.3"}} {
+		b.Run(tt.name, func(b *testing.B) {
+			const n = benchStreams
+			tr := NewTracker(time.Minute)
+			a, z := [4]byte{10, 0, 0, 1}, [4]byte{10, 0, 0, 2}
+			h := newHeader(1, 160)
+			now := time.Unix(1, 0)
+			for i := range n {
+				id := strconv.Itoa(i)
+				tr.Register("10.0.0.1", uint16(4000+i), MediaLabels{CallID: id, Role: RoleSender})
+				tr.Register("10.0.0.2", uint16(6000+i), MediaLabels{CallID: id, Role: RoleReceiver})
+				tr.ObserveIPv4(a, uint16(4000+i), z, uint16(6000+i), h, now)
+				tr.Register("10.0.0.3", uint16(8000+i), MediaLabels{CallID: "existing"})
+			}
+			i := 0
+			j := 0
+			b.ReportAllocs()
+			for b.Loop() {
+				if i == 0 {
+					if j == n {
+						tr.Replace("other")
+						j = 0
+					}
+					tr.Register(tt.target, uint16(8000+j), MediaLabels{CallID: "other"})
+					j++
+					h.SequenceNumber++
+					h.Timestamp += 160
+					now = now.Add(20 * time.Millisecond)
+				}
+				if _, ok := tr.ObserveIPv4(a, uint16(4000+i), z, uint16(6000+i), h, now); !ok {
+					b.Fatal("no match")
+				}
+				i = (i + 1) % n
+			}
+		})
 	}
 }

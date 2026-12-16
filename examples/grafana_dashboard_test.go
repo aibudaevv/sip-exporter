@@ -373,7 +373,7 @@ func TestGrafanaDashboardOneWayAudioPanels(t *testing.T) {
 		"100 *", "rtp_oneway_calls_total", "sdc_total", "$__rate_interval")
 
 	for _, p := range []panel{ratePanel, ratioPanel} {
-		for _, part := range []string{"two registered media endpoints", "one direction"} {
+		for _, part := range []string{"two registered media endpoints", "one direction", "Agreed one-way SDP traffic is excluded"} {
 			if !strings.Contains(p.Description, part) {
 				t.Errorf("panel %q description lacks %q: %s", p.Title, part, p.Description)
 			}

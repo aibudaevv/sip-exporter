@@ -5,12 +5,15 @@ package sdp
 
 import (
 	"bytes"
+	"cmp"
+	"math"
 	"strconv"
 	"strings"
 )
 
 const (
 	mediaAudio  = "audio"
+	mediaFields = 4 // media, port, protocol and at least one format
 	ipVerIPv4   = "IP4"
 	ipNullHold  = "0.0.0.0"
 	connFields  = 3 // "c=IN <addrtype> <addr>"
@@ -21,6 +24,8 @@ const (
 
 // Media describes one audio media line of an SDP body, resolved for correlation.
 type Media struct {
+	Index      int // zero-based position among all m= sections
+	Direction  Direction
 	IP         string           // connection IP (per-media c= || session c= || o= fallback)
 	Port       uint16           // port from m=audio <port>
 	RTCPPort   uint16           // RTCP port from a=rtcp (RFC 3605); 0 when absent
@@ -31,70 +36,151 @@ type Media struct {
 	SRTP       bool             // DTLS-SRTP fingerprint present (a=fingerprint): media setup needs extra time
 }
 
-// Parse parses an SDP body and returns the active audio media descriptions.
-// Held (c=0.0.0.0), inactive (a=inactive) and IPv6 media are skipped — they do
-// not produce RTP on the IPv4 capture path. When c= is absent entirely the
-// origin (o=) IP is used as a best-effort fallback.
+type audioSection struct {
+	Media
+
+	portRange bool
+}
+
+// Parse returns active, single-port IPv4 audio endpoints for RTP correlation.
+// The origin address is a fallback only when no connection line is present.
 func Parse(body []byte) []Media {
-	if len(body) == 0 {
-		return nil
+	sections, _ := parse(body)
+	return active(sections)
+}
+
+func active(sections []audioSection) []Media {
+	var media []Media
+	for _, m := range sections {
+		if m.Port == 0 || m.portRange || m.Direction == Inactive || m.Direction == conflictingInactive {
+			continue
+		}
+		if m.IP == ipNullHold || detectIPVer(m.IP) != ipVerIPv4 {
+			continue
+		}
+		media = append(media, m.Media)
 	}
+	return media
+}
+
+// parse keeps original m= positions and reports any malformed audio section.
+// Even endpoints outside the capture path participate in offer/answer matching.
+func parse(body []byte) ([]audioSection, bool) {
+	var sections []audioSection
+	var incomplete bool
 	lines := bytes.Split(body, []byte("\n"))
-	sessionIP := ""
-	originIP := ""
-	sessionCSeen := false
-	var result []Media
+	var sessionIP string
+	var sessionCSeen bool
+	var session Direction
+	index := 0
 
 	for i := 0; i < len(lines); i++ {
-		line := strings.TrimSpace(string(lines[i]))
+		raw := string(lines[i])
+		line := strings.TrimSpace(raw)
 		switch {
-		case strings.HasPrefix(line, "o="):
-			originIP = extractOriginIP(line)
-		case strings.HasPrefix(line, "m="):
-			media, consumed, ok := parseMedia(lines, i, sessionIP)
-			i += consumed
-			if !ok {
-				continue
-			}
-			if media.IP == "" {
-				// best-effort fallback when no c= is present at all
-				media.IP = originIP
-			}
-			// Skip hold (0.0.0.0) and non-IPv4: no RTP on the IPv4 capture path.
-			if media.IP == ipNullHold || detectIPVer(media.IP) != ipVerIPv4 {
-				continue
-			}
-			result = append(result, media)
-		case strings.HasPrefix(line, "c=") && !sessionCSeen && !hasMediaBefore(lines, i):
-			// session-level connection: the first c= appearing before any m=
-			ip, ver := extractConnIP(line)
-			if ver == ipVerIPv4 {
-				sessionIP = ip
-			}
+		case strings.HasPrefix(line, "o=") && !sessionCSeen && index == 0:
+			sessionIP = extractOriginIP(line)
+		case strings.HasPrefix(line, "c=") && !sessionCSeen && index == 0:
+			sessionIP = extractConnIP(line)
 			sessionCSeen = true
+		case strings.HasPrefix(line, "m="):
+			fields := strings.Fields(strings.TrimPrefix(line, "m="))
+			start := i + 1
+			i += consumeUntilNextMedia(lines, start)
+			index++
+			if len(fields) == 0 || fields[0] != mediaAudio {
+				continue
+			}
+			if !validAudioLine(raw) {
+				incomplete = true
+				continue
+			}
+			media, ok := parseMedia(fields, lines[start:i+1], sessionIP)
+			if !ok {
+				incomplete = true
+				continue
+			}
+			media.Index = index - 1
+			media.Direction = cmp.Or(media.Direction, session, SendRecv)
+			sections = append(sections, media)
+		case index == 0:
+			session = directionAttribute(session, line)
 		}
 	}
 
-	return result
+	return sections, incomplete
 }
 
-// parseMedia parses one m=audio section starting at lines[start] until the next
-// m= line or end. Returns the resolved Media, the number of additional lines
-// consumed (after the m= line), and ok=false if the section must be skipped.
-func parseMedia(lines [][]byte, start int, sessionIP string) (Media, int, bool) {
-	first := strings.TrimSpace(string(lines[start]))
-	// "m=audio <port> ..."
-	fields := strings.Fields(strings.TrimPrefix(first, "m="))
-	if len(fields) < 2 || fields[0] != mediaAudio {
-		// non-audio media: consume its subsection but produce nothing
-		consumed := consumeUntilNextMedia(lines, start+1)
-		return Media{}, consumed, false
+// Check the original line because TrimSpace and Fields accept Unicode whitespace.
+func validAudioLine(raw string) bool {
+	line := strings.TrimSuffix(raw, "\r")
+	for i := range len(line) {
+		if c := line[i]; c != '\t' && (c < ' ' || c > '~') {
+			return false
+		}
 	}
+	return true
+}
 
-	port, err := strconv.Atoi(fields[1])
-	if err != nil || port <= 0 || port > 65535 {
-		consumed := consumeUntilNextMedia(lines, start+1)
-		return Media{}, consumed, false
+// RFC 8866 §9 permits printable ASCII except spaces and these separators.
+func validToken(s string) bool {
+	for _, c := range s {
+		if c < '!' || c > '~' || strings.ContainsRune(`"(),/:;<=>?@[\]`, c) {
+			return false
+		}
+	}
+	return s != ""
+}
+
+// parseMediaProfile reports whether proto carries RTP and whether proto and all formats are valid.
+func parseMediaProfile(proto string, formats []string) (bool, bool) {
+	var rtp bool
+	switch proto {
+	case "RTP/AVP", "RTP/AVPF", "RTP/SAVP", "RTP/SAVPF":
+		rtp = true
+	default:
+		for part := range strings.SplitSeq(proto, "/") {
+			if !validToken(part) {
+				return false, false
+			}
+			rtp = rtp || strings.EqualFold(part, "RTP")
+		}
+	}
+	for _, format := range formats {
+		if rtp {
+			// RTP payload types are unsigned 7-bit numbers.
+			if _, err := strconv.ParseUint(format, 10, 7); err != nil {
+				return false, false
+			}
+		} else if !validToken(format) {
+			return false, false
+		}
+	}
+	return rtp, true
+}
+
+func parseMedia(fields []string, lines [][]byte, sessionIP string) (audioSection, bool) {
+	if len(fields) < mediaFields {
+		return audioSection{}, false
+	}
+	rtp, ok := parseMediaProfile(fields[2], fields[3:])
+	if !ok {
+		return audioSection{}, false
+	}
+	base, count, portRange := strings.Cut(fields[1], "/")
+	port, err := strconv.ParseUint(base, 10, 16)
+	if err != nil {
+		return audioSection{}, false
+	}
+	if portRange {
+		n, countErr := strconv.ParseUint(count, 10, 16)
+		// RFC 8866 §5.14 counts RTP/RTCP pairs for RTP port ranges.
+		if rtp {
+			n *= 2
+		}
+		if countErr != nil || n == 0 || port+n-1 > math.MaxUint16 {
+			return audioSection{}, false
+		}
 	}
 
 	media := Media{
@@ -103,22 +189,11 @@ func parseMedia(lines [][]byte, start int, sessionIP string) (Media, int, bool) 
 		Codecs:     make(map[uint8]string),
 		ClockRates: make(map[uint8]uint32),
 	}
-	inactive := false
-	mediaIP := ""
-
-	j := start + 1
-scan:
-	for ; j < len(lines); j++ {
-		line := strings.TrimSpace(string(lines[j]))
+	for _, raw := range lines {
+		line := strings.TrimSpace(string(raw))
 		switch {
-		case strings.HasPrefix(line, "m="):
-			j-- // leave this m= for the outer loop
-			break scan
 		case strings.HasPrefix(line, "c="):
-			ip, _ := extractConnIP(line)
-			mediaIP = ip
-		case line == "a=inactive":
-			inactive = true
+			media.IP = extractConnIP(line)
 		case strings.HasPrefix(line, "a=fingerprint"),
 			strings.HasPrefix(line, "a=crypto:"):
 			media.SRTP = true
@@ -128,18 +203,11 @@ scan:
 			media.RTCPPort, media.RTCPAddr = parseRTCPAttr(line)
 		case line == "a=rtcp-mux":
 			media.RTCPMux = true
+		default:
+			media.Direction = directionAttribute(media.Direction, line)
 		}
 	}
-	consumed := j - start
-
-	if inactive {
-		return Media{}, consumed, false
-	}
-	if mediaIP != "" {
-		media.IP = mediaIP
-	}
-	// IP filtering (hold / IPv6 / empty→origin fallback) is applied by the caller.
-	return media, consumed, true
+	return audioSection{Media: media, portRange: portRange}, true
 }
 
 func consumeUntilNextMedia(lines [][]byte, from int) int {
@@ -151,18 +219,18 @@ func consumeUntilNextMedia(lines [][]byte, from int) int {
 	return len(lines) - from
 }
 
-// extractConnIP parses "c=IN IP4 <addr>" / "c=IN IP6 <addr>" and returns (addr, version).
-func extractConnIP(line string) (string, string) {
+// extractConnIP parses "c=IN IP4 <addr>" / "c=IN IP6 <addr>" for negotiation.
+func extractConnIP(line string) string {
 	rest := strings.TrimPrefix(line, "c=")
 	fields := strings.Fields(rest)
 	if len(fields) < connFields {
-		return "", ""
+		return ""
 	}
 	addr := fields[2]
 	if idx := strings.IndexByte(addr, '/'); idx != -1 {
 		addr = addr[:idx]
 	}
-	return addr, fields[1] // addr, version (IN <ver> <addr>)
+	return addr
 }
 
 // extractOriginIP parses "o=<user> <sess-id> <sess-ver> IN IP4 <addr>".
@@ -235,15 +303,4 @@ func detectIPVer(ip string) string {
 		}
 	}
 	return ipVerIPv4
-}
-
-// hasMediaBefore reports whether any m= line precedes index i (i.e. this c=
-// belongs to a media section, not the session level).
-func hasMediaBefore(lines [][]byte, i int) bool {
-	for k := range i {
-		if bytes.HasPrefix(bytes.TrimSpace(lines[k]), []byte("m=")) {
-			return true
-		}
-	}
-	return false
 }

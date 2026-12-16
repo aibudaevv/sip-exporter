@@ -719,7 +719,7 @@ Incremented when a call is **answered** (non-re-INVITE 200 OK on a dialog that r
 This is distinct from `sessions_missing_rtp_total`, which is evaluated at dialog teardown. FAS reports either from the periodic sweep after the configured threshold (plus the DTLS-SRTP grace where applicable), or at BYE after an independent 3s floor.
 
 - Pending entry is created at the 200 OK (only when SDP registered ≥1 media endpoint; held SDP `c=0.0.0.0` is excluded — no media is expected).
-- It is cleared once **≥2 forward RTP packets** reach the dialog's media endpoint (a single stray/spoofed packet must not mask a media-less call).
+- The exporter requires **at least two forward RTP packets in one stream** to confirm media. A duplicate of the first packet does not count.
 - At BYE, a media-less call is reported when answer→BYE is at least 3s; shorter calls are cleared without a signal. Session-Expires expiry clears the pending entry.
 
 | Config | Env var | Default |
@@ -736,10 +736,28 @@ rate(sip_exporter_fas_calls_total[5m])
 This heuristic uses SIP signaling and observed RTP, but does not decode audio. It detects answered calls without the expected media, not proof of fraud. Recognizing ringing tones or silence inside received audio is outside its scope. Known limitations:
 
 - **Adversarial defeat is inherent.** A party that controls the answering endpoint can send a short RTP burst (≥2 packets) to cancel the signal. The ≥2-packet gate only raises the bar against accidental/coincidental clears, not a determined adversary.
-- **Side-gated clearing (answer-side media required).** FAS is cleared only when media from the *answering* side is observed (it arrives at the offer/caller endpoint). Media from the *calling* side does **not** defeat FAS — a fraudster's false 200 OK can no longer be masked by the victim's own upstream RTP. This requires the INVITE offer SDP to have been cached; if the INVITE was not seen (exporter started mid-call, late offer), the originating side cannot be determined and FAS falls back to any-media-clears. Under NAT that remaps the answering side's source port, side detection degrades gracefully to that same fallback.
+- **RTP direction.** With a usable INVITE offer, the exporter checks the RTP destination
+  against the offer endpoints. If the offer was received but none of its endpoints can be
+  captured, the RTP source must match an endpoint in the answer. Packets sent to that
+  endpoint by the caller do not clear FAS. In this case, NAT that changes the answering
+  side's source IP or port can cause a false alert. If the offer was never cached, a
+  correlated stream in either direction can clear FAS.
 - **DTLS-SRTP grace (sweep path only).** When the answer SDP carries `a=fingerprint` (RFC 4572) or `a=crypto:` (RFC 4568 SDES), the sweep deadline receives a per-call grace (`fasSRTPGrace`, 15 s) on top of the base threshold, so ICE/DTLS setup does not false-positive on WebRTC-trunked calls. The BYE path uses `fasByeFloor` (3 s) regardless of SRTP — a fake `a=fingerprint` must not let a fraudster evade detection by hanging up within the grace window. Tradeoff: a WebRTC call that fails ICE and hangs up after 3 s may false-positive.
 - **Short dead-air calls reported at BYE.** A call that answered with no answer-side RTP and ends via BYE before the sweep threshold is reported at teardown when answer→BYE ≥ `fasByeFloor` (3 s), covering the common FAS pattern where the caller hangs up on dead air. Shorter calls (immediate abandonment) are excluded.
-- **Re-INVITE un-hold blind spot.** If the initial 200 OK carried held SDP (`c=0.0.0.0`, no pending entry created) and a later re-INVITE offers real media, the call is never FAS-tracked. Rare (hold→unhold without any prior RTP).
+- **Negotiated media.** A re-INVITE cancels a pending FAS check only when every audio section
+  matches by original `m=` position and the answer marks each one `inactive` or rejects it with
+  port zero (for example, `m=audio 0 RTP/AVP 8`). Missing or malformed audio lines and conflicting
+  directions leave the check in place. This includes a bare `m=audio 0`, invalid protocol tokens
+  such as `RTP//AVP`, invalid formats and port ranges extending past 65535. Each RTP format must
+  be a decimal payload type from 0 to 127. RTP ranges count RTP/RTCP pairs, so `65534/2`
+  overflows for RTP but fits two consecutive UDP ports without RTP. Resume does not
+  start a new check. An active `recvonly` answer can still trigger FAS because the detector
+  expects answer-side RTP even when the offerer alone sends media.
+- **IPv4 capture.** Audio sections with a hostname, IPv6 address or port range such as `5010/2`
+  count during negotiation. An active pair keeps a pending FAS check open even when neither
+  endpoint can be captured. The exporter registers only single-port IPv4 endpoints for RTP/RTCP
+  and uses `o=` only when both session and media `c=` lines are absent. An initial exchange
+  with no eligible endpoints does not start a FAS check.
 - **No audio-content analysis.** A fraudster streaming silence or comfort noise passes the media-established check.
 - **RTP capture dependency.** FAS reliability equals RTP capture completeness. SIP batches wait for userspace packet capacity; RTP admission is non-blocking and rejects packets when capacity is insufficient or an already-waiting SIP batch has priority (`rtp_dropped_total`). Correlate `rate(sip_exporter_rtp_dropped_total[5m])` with `fas_calls_total` before alerting — a spike in drops during high traffic can cause false FAS positives by losing the answer-side RTP.
 - **One-way media false positives.** Legitimate receive-only answering endpoints can trigger FAS because they do not send answer-side RTP. Account for such services in alert routing; per-endpoint filtering requires labels that identify those services.
@@ -929,9 +947,25 @@ payload types, including dynamic PTs (96–127). Profile selection ignores case.
 
 These counters are evaluated at dialog teardown (BYE 200 OK or Session-Expires expiry) and carry `carrier, ua_type, source_country, direction` (no `codec` label — they describe the dialog, not a single stream).
 
-`sip_exporter_rtp_oneway_calls_total{carrier,ua_type,source_country,direction}` *(counter)*: dialogs where 2+ media endpoints were registered (SDP from both parties) but RTP was observed in only one direction.
+`sip_exporter_rtp_oneway_calls_total{carrier,ua_type,source_country,direction}` *(counter)*: completed dialogs with unexpected one-way RTP in the last media revision.
 
-`sip_exporter_sessions_missing_rtp_total{carrier,ua_type,source_country,direction}` *(counter)*: dialogs with SDP media endpoints but no RTP observed at all.
+The exporter checks the INVITE offer and 200 OK answer ([RFC 3264 §6.1](https://www.rfc-editor.org/rfc/rfc3264#section-6.1))
+when each side has one active audio section eligible for capture at the same SDP `m=` position.
+Media attributes override session attributes. The default is `sendrecv`.
+A `sendonly`/`recvonly` pair in either order, or a `sendrecv` offer with a one-way answer,
+allows RTP in the agreed direction. Only reverse RTP still counts as a fault.
+When SDP allows RTP in both directions or the exporter cannot determine a unique pair and its direction
+from the eligible endpoints, the fallback counts dialogs with at least two registered
+endpoints and RTP observed on exactly one. This fallback applies if either endpoint is
+shared at teardown or the exporter observed RTP for this dialog while it was shared.
+On a shared destination, a matching stream or a unique source (including a learned alias)
+can identify the original dialog. The fallback still applies to that dialog after the overlap ends.
+A temporary overlap without RTP preserves the agreed direction. The `direction` label describes the SIP call.
+
+`sip_exporter_sessions_missing_rtp_total{carrier,ua_type,source_country,direction}` *(counter)*: dialogs with active SDP media endpoints at teardown and no RTP observed during the entire dialog.
+A successful re-INVITE replaces the media revision. The exporter excludes both endpoints
+of each inactive or rejected audio section. If no active endpoints remain, neither dialog counter
+increases. After resume, earlier RTP still prevents a missing-RTP event.
 
 > Both metrics rely on a persistent per-dialog RTP record that survives stream TTL expiry,
 > ensuring accurate detection even when RTP streams were cleaned up before dialog teardown.

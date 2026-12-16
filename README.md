@@ -462,4 +462,9 @@ See [LICENSE](LICENSE) for full text.
 - 📧 For commercial licensing without AGPL requirements, contact the author
 
 ## Changelog
+
+**Unreleased** — Correctly negotiated one-way RTP no longer increases
+`rtp_oneway_calls_total` for a single unambiguous audio pair. Counts can drop after upgrading.
+See [RTP dialog metrics](docs/METRICS.md#rtp-dialog-quality-metrics).
+
 See the [GitHub Releases](https://github.com/aibudaevv/sip-exporter/releases) for version history.

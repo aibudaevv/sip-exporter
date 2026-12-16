@@ -2360,7 +2360,7 @@ func TestFasTrackerSignalsAfterThreshold(t *testing.T) {
 	tracker.store(
 		"call-1",
 		fasEntry{carrier: "carrier-a", uaType: "yealink", sourceCountry: "US", direction: "inbound"},
-		nil,
+		fasGate{},
 		false,
 	)
 	require.Zero(t, mm.fasCalls, "immediately after 200 OK, FAS must not fire")
@@ -2381,7 +2381,7 @@ func TestFasTrackerNoSignalBeforeThreshold(t *testing.T) {
 	tracker.store(
 		"call-1",
 		fasEntry{carrier: "carrier-a", uaType: "yealink", sourceCountry: "US", direction: "inbound"},
-		nil,
+		fasGate{},
 		false,
 	)
 	tracker.sweep(mm)
@@ -2396,7 +2396,7 @@ func TestFasTrackerClearPreventsSignal(t *testing.T) {
 	tracker.store(
 		"call-1",
 		fasEntry{carrier: "carrier-a", uaType: "yealink", sourceCountry: "US", direction: "inbound"},
-		nil,
+		fasGate{},
 		false,
 	)
 	tracker.clear("call-1")
@@ -2413,7 +2413,7 @@ func TestFasTrackerPreservesLabelsOnFire(t *testing.T) {
 	tracker.store(
 		"call-1",
 		fasEntry{carrier: "carrier-b", uaType: "grandstream", sourceCountry: "DE", direction: "outbound"},
-		nil,
+		fasGate{},
 		false,
 	)
 	time.Sleep(70 * time.Millisecond)
@@ -2435,7 +2435,7 @@ func TestFasTrackerNilTrackerSafe(t *testing.T) {
 	tracker.store(
 		"call-1",
 		fasEntry{carrier: "carrier", uaType: "ua", sourceCountry: "US", direction: "inbound"},
-		nil,
+		fasGate{},
 		false,
 	)
 	tracker.clear("call-1")
@@ -3016,8 +3016,8 @@ func TestFASSweepDoesNotHoldLockDuringReport(t *testing.T) {
 	t0 := time.Unix(1_700_000_000, 0)
 	ft.SetNow(func() time.Time { return t0 })
 
-	ft.store("expired-1", fasEntry{}, nil, false)
-	ft.store("expired-2", fasEntry{}, nil, false)
+	ft.store("expired-1", fasEntry{}, fasGate{}, false)
+	ft.store("expired-2", fasEntry{}, fasGate{}, false)
 
 	ft.SetNow(func() time.Time { return t0.Add(2 * time.Hour) })
 
@@ -3056,7 +3056,7 @@ func TestFASFinalizeOnByeDoesNotHoldLockDuringReport(t *testing.T) {
 	t0 := time.Unix(1_700_000_000, 0)
 	ft.SetNow(func() time.Time { return t0 })
 
-	ft.store("call-bye", fasEntry{}, nil, false)
+	ft.store("call-bye", fasEntry{}, fasGate{}, false)
 
 	// Advance past byeFloor so finalizeOnBye will report.
 	ft.SetNow(func() time.Time { return t0.Add(2 * time.Hour) })
@@ -3119,7 +3119,7 @@ func TestFASSweepLatency10kEntries(t *testing.T) {
 	ft.SetNow(func() time.Time { return t0 })
 
 	for i := range 10_000 {
-		ft.store(fmt.Sprintf("call-%d", i), fasEntry{}, nil, false)
+		ft.store(fmt.Sprintf("call-%d", i), fasEntry{}, fasGate{}, false)
 	}
 	ft.SetNow(func() time.Time { return t0.Add(2 * time.Hour) })
 
@@ -3138,7 +3138,7 @@ func BenchmarkHandleRTP_FASHotPath(b *testing.B) {
 	e.pktTimestamp = time.Unix(1_700_000_000, 0)
 
 	for i := range 1000 {
-		e.fasTracker.store(fmt.Sprintf("filler-%d", i), fasEntry{}, nil, false)
+		e.fasTracker.store(fmt.Sprintf("filler-%d", i), fasEntry{}, fasGate{}, false)
 	}
 	e.storeInviteSDP("bench", "", []byte(fasSdpOffer), "from-tag")
 	require.NoError(b,
@@ -6729,8 +6729,8 @@ func TestRegisterMediaEndpointsRetainsDuplicateSDPEndpointOnce(t *testing.T) {
 	body := []byte("v=0\r\nc=IN IP4 192.0.2.10\r\nm=audio 5004 RTP/AVP 8\r\na=rtpmap:8 PCMA/8000\r\n")
 	labels := mediatracker.MediaLabels{CallID: "call-1"}
 
-	e.registerMediaEndpoints(body, labels)
-	e.registerMediaEndpoints(body, labels)
+	e.registerMediaEndpoints(sdp.Parse(body), labels)
+	e.registerMediaEndpoints(sdp.Parse(body), labels)
 
 	require.Equal(t, uint(1), e.rtpEndpointRefs[rtpEndpointKey{IP: 0xC000020A, Port: 5004}])
 	require.Equal(t, uint(1), e.rtpEndpointRefs[rtpEndpointKey{IP: 0xC000020A, Port: 5005}])

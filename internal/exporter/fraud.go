@@ -173,6 +173,7 @@ type fasEntry struct {
 	createdAt     time.Time
 	deadline      time.Time // createdAt + threshold (+ fasSRTPGrace when SRTP); sweep fires after this
 	byeFloor      time.Time // earliest teardown time at which finalizeOnBye may report FAS (createdAt + fasByeFloor, independent of SRTP)
+	answerOnly    bool
 	carrier       string
 	uaType        string
 	sourceCountry string
@@ -187,6 +188,11 @@ type fasEndpoint struct {
 	port       uint16
 }
 
+type fasGate struct {
+	endpoints  []fasEndpoint
+	answerOnly bool
+}
+
 func toOfferSet(eps []fasEndpoint) map[fasEndpoint]struct{} {
 	set := make(map[fasEndpoint]struct{}, len(eps))
 	for _, ep := range eps {
@@ -199,10 +205,8 @@ type fasTracker struct {
 	mu        sync.Mutex
 	threshold time.Duration
 	entries   map[string]fasEntry
-	// offer holds the offer-side media endpoints (from the INVITE SDP) per
-	// Call-ID. Answer-side media is detected by its arrival at an offer endpoint
-	// (callee→caller); only such media defeats FAS. When empty for a call (INVITE
-	// SDP was not cached), the side is unknown and any media clears (legacy).
+	// offer stores offer destinations or, in answerOnly mode, answer sources.
+	// An uncached offer leaves the set empty and either direction qualifies.
 	offer map[string]map[fasEndpoint]struct{}
 	now   func() time.Time
 }
@@ -229,7 +233,7 @@ func (t *fasTracker) SetNow(now func() time.Time) {
 	t.mu.Unlock()
 }
 
-func (t *fasTracker) store(callID string, e fasEntry, offerEndpoints []fasEndpoint, srtp bool) {
+func (t *fasTracker) store(callID string, e fasEntry, gate fasGate, srtp bool) {
 	if t == nil || callID == "" {
 		return
 	}
@@ -244,20 +248,18 @@ func (t *fasTracker) store(callID string, e fasEntry, offerEndpoints []fasEndpoi
 	}
 	e.deadline = deadline
 	e.byeFloor = byeFloor
+	e.answerOnly = gate.answerOnly
 	t.entries[callID] = e
-	if len(offerEndpoints) > 0 {
-		t.offer[callID] = toOfferSet(offerEndpoints)
+	if len(gate.endpoints) > 0 {
+		t.offer[callID] = toOfferSet(gate.endpoints)
+	} else {
+		delete(t.offer, callID)
 	}
 }
 
-// updateOffer replaces the offer endpoints for an existing FAS entry when new
-// endpoints are provided, and extends the deadline when the re-INVITE answer
-// indicates SRTP. When offerEndpoints is empty (retransmitted 200 OK whose
-// INVITE SDP was already consumed, or a held-SDP re-INVITE) the existing offer
-// set is preserved so side-gating is not silently lost. No-op when the entry
-// was already cleared. The timer is NOT reset — the callee had time to send
-// media before the re-INVITE.
-func (t *fasTracker) updateOffer(callID string, offerEndpoints []fasEndpoint, srtp bool) {
+// updateOffer preserves the previous gate on an empty revision and applies
+// SRTP grace relative to the original answer time.
+func (t *fasTracker) updateOffer(callID string, gate fasGate, srtp bool) {
 	if t == nil || callID == "" {
 		return
 	}
@@ -267,8 +269,9 @@ func (t *fasTracker) updateOffer(callID string, offerEndpoints []fasEndpoint, sr
 	if !ok {
 		return
 	}
-	if len(offerEndpoints) > 0 {
-		t.offer[callID] = toOfferSet(offerEndpoints)
+	if len(gate.endpoints) > 0 {
+		e.answerOnly = gate.answerOnly
+		t.offer[callID] = toOfferSet(gate.endpoints)
 	}
 	if srtp {
 		graceDeadline := e.createdAt.Add(t.threshold + fasSRTPGrace)
@@ -298,22 +301,16 @@ func (t *fasTracker) Size() int {
 	return len(t.entries)
 }
 
-// clearIfAnswerMedia clears the FAS pending entry for callID once the answering
-// side has sent ≥ fasMediaPacketsThreshold forward RTP packets. Answer-side media
-// arrives at a registered offer-side endpoint (callee→caller), so a stream keyed
-// by an offer endpoint proves the answer side sent media. When no offer endpoints
-// are tracked (INVITE offer SDP not cached), the side is unknown and any media
-// clears the entry (legacy fallback, avoids new false FAS alerts). A src-fallback
-// match (late offer, answer endpoint not registered) on an offer endpoint is the
-// caller's own media and does not clear — matchedBy distinguishes this from a
-// genuine dst match.
+// clearIfAnswerMedia requires forward RTP to the offer or, if the received
+// offer has no usable endpoints, from the answer.
 func (t *fasTracker) clearIfAnswerMedia(callID string, ep fasEndpoint, packetsTotal uint64, matchedBy string) {
 	if t == nil || callID == "" || packetsTotal < fasMediaPacketsThreshold {
 		return
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if _, ok := t.entries[callID]; !ok {
+	e, ok := t.entries[callID]
+	if !ok {
 		return
 	}
 	offer, hasOffer := t.offer[callID]
@@ -322,7 +319,11 @@ func (t *fasTracker) clearIfAnswerMedia(callID string, ep fasEndpoint, packetsTo
 		delete(t.offer, callID)
 		return
 	}
-	if _, isOffer := offer[ep]; isOffer && matchedBy != "src" {
+	want := "dst"
+	if e.answerOnly {
+		want = "src"
+	}
+	if _, found := offer[ep]; found && matchedBy == want {
 		delete(t.entries, callID)
 		delete(t.offer, callID)
 	}

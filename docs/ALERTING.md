@@ -41,8 +41,9 @@ The pack covers exporter availability, kernel socket drops, userspace RTP drops,
 saturation, degraded SER, RTP loss, missing RTP, and one-way RTP. Any sustained userspace RTP drops,
 the 1% socket-drop, 80% channel, 90% SER, and 5% RTP/media failure thresholds, and the traffic floor
 are initial settings to validate against your traffic, not universal SLOs. Observe at least seven days of normal traffic before
-changing them. Exclude intentional one-way media such as paging, IVR, or voicemail before routing
-that alert to an escalation policy.
+changing them. The one-way counter excludes RTP that follows a clear one-way SDP agreement.
+Before escalating, check paging, IVR and voicemail calls that advertise `sendrecv` or have
+incomplete SDP. Compare the rate before and after the upgrade when reviewing thresholds.
 
 Every alert links to this section and states the symptom with a likely cause. Use raw
 `sip_exporter_*` metrics and the dashboard to distinguish a network problem from incomplete capture.

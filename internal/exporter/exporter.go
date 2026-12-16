@@ -1747,47 +1747,57 @@ func (e *exporter) handleInvite200OK(
 		Carrier: carrier, UAType: uaType, SourceCountry: sourceCountry, CallID: callID, Direction: direction,
 	}
 	offerSDP, hasOfferSDP := e.takeInviteSDP(callID, string(packet.CSeq.ID), string(packet.From.Tag))
-	hasAnswerSDP := isSDPContentType(packet.ContentType)
 	if isReinvite && !hasOfferSDP {
 		return nil
 	}
+	var answerSDP []byte
+	if isSDPContentType(packet.ContentType) {
+		answerSDP = packet.Body
+	}
+	offer, answer, mode := sdp.Negotiate(offerSDP, answerSDP)
+	offerLabels, answerLabels := labels, labels
+	switch mode {
+	case sdp.SendOnly:
+		offerLabels.Role, answerLabels.Role = mediatracker.RoleSender, mediatracker.RoleReceiver
+	case sdp.RecvOnly:
+		offerLabels.Role, answerLabels.Role = mediatracker.RoleReceiver, mediatracker.RoleSender
+	case sdp.SendRecv, sdp.Inactive, sdp.Unknown:
+		// No unidirectional role to assign.
+	}
+
 	e.mediaLifecycleMu.Lock()
 	defer e.mediaLifecycleMu.Unlock()
-	if isReinvite && hasOfferSDP {
-		e.replaceMediaRevision(callID, func() {
-			// Registration is ownership-idempotent; the main flow repeats it to
-			// collect FAS metadata without changing the primary INVITE path.
-			e.registerMediaEndpoints(offerSDP, labels)
-			if hasAnswerSDP {
-				e.registerMediaEndpoints(packet.Body, labels)
-			}
-		})
-	}
-	var offerEndpoints []fasEndpoint
-	mediaEndpoints := 0
-	if hasOfferSDP {
-		eps, _ := e.registerMediaEndpoints(offerSDP, labels)
-		mediaEndpoints += len(eps)
-		offerEndpoints = appendFASOfferEndpoints(offerEndpoints, eps)
-	}
-	answerSRTP := false
-	if hasAnswerSDP {
-		eps, srtp := e.registerMediaEndpoints(packet.Body, labels)
-		mediaEndpoints += len(eps)
+	var gate fasGate
+	var answerSRTP bool
+	register := func() {
+		endpoints, _ := e.registerMediaEndpoints(offer, offerLabels)
+		answers, srtp := e.registerMediaEndpoints(answer, answerLabels)
 		answerSRTP = srtp
-	}
-	if !isReinvite && mediaEndpoints > 0 {
-		e.fasTracker.store(callID, fasEntry{
-			carrier: carrier, uaType: uaType, sourceCountry: sourceCountry, direction: direction,
-		}, offerEndpoints, answerSRTP)
+		if len(endpoints) == 0 && hasOfferSDP {
+			endpoints, gate.answerOnly = answers, true
+		}
+		gate.endpoints = fasEndpoints(endpoints)
 	}
 	if isReinvite {
-		e.fasTracker.updateOffer(callID, offerEndpoints, answerSRTP)
+		e.replaceMediaRevision(callID, register)
+		if mode == sdp.Inactive {
+			e.fasTracker.clear(callID)
+		} else {
+			e.fasTracker.updateOffer(callID, gate, answerSRTP)
+		}
+		return nil
+	}
+	register()
+	if len(offer)+len(answer) > 0 {
+		e.fasTracker.store(callID, fasEntry{
+			carrier: carrier, uaType: uaType, sourceCountry: sourceCountry, direction: direction,
+		}, gate, answerSRTP)
 	}
 	return nil
 }
 
-func appendFASOfferEndpoints(dst []fasEndpoint, endpoints []mediatracker.MediaEndpoint) []fasEndpoint {
+func fasEndpoints(endpoints []mediatracker.MediaEndpoint) []fasEndpoint {
+	var dst []fasEndpoint
 	for _, ep := range endpoints {
 		if key, ok := ipPortToKey(ep.IP, ep.Port); ok {
 			dst = append(dst, fasEndpoint{ip: key.IP, port: key.Port})
@@ -2296,19 +2306,19 @@ func (e *exporter) cleanupInviteSDP() {
 	cleanupExpired(&e.inviteSDPMutex, e.inviteSDP, defaultInviteTTL)
 }
 
-// registerMediaEndpoints parses an SDP body and registers each audio media
+// registerMediaEndpoints registers each active SDP audio media
 // endpoint in the media tracker under the given dialog labels. Returns the
 // endpoints and whether any carry SRTP (0 endpoints for held/inactive/IPv6 SDP).
 // When an a=rtcp attribute (RFC 3605) declares a separate RTCP port, that
 // endpoint is also registered in the BPF rtp_endpoints map so non-mux RTCP is
 // captured.
 func (e *exporter) registerMediaEndpoints(
-	body []byte,
+	media []sdp.Media,
 	labels mediatracker.MediaLabels,
 ) ([]mediatracker.MediaEndpoint, bool) {
 	var endpoints []mediatracker.MediaEndpoint
 	srtp := false
-	for _, m := range sdp.Parse(body) {
+	for _, m := range media {
 		ml := labels
 		ml.SDPCodecs = m.Codecs
 		ml.ClockRates = m.ClockRates
