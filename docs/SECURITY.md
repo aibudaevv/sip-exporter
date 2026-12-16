@@ -68,7 +68,7 @@ By default, SIP-exporter sends an **anonymous telemetry beacon** to the project 
 
 The default `info` level does not log raw packet payloads, but FAS warnings include the SIP Call-ID. At `debug`, diagnostic records include raw SIP message data and may include Call-IDs and media endpoint IP addresses and ports. These records go to stdout/stderr rather than the `sip-exporter-state` volume, but Docker or an orchestrator logging driver may retain them.
 
-In production, use `SIP_EXPORTER_LOGGER_LEVEL=info` (the default) or `error`, restrict access to collected logs, and apply an appropriate retention policy. Enable `debug` only in a controlled troubleshooting window. The accepted values are `error`, `info`, and `debug`; any other value currently selects debug logging.
+In production, use `SIP_EXPORTER_LOGGER_LEVEL=info` (the default) or `error`, restrict access to collected logs, and apply an appropriate retention policy. Enable `debug` only in a controlled troubleshooting window. Accepted values are `debug`, `info`, `warn`, `warning`, and `error`. Case and surrounding whitespace are ignored. Missing or unrecognized values default to `info`.
 
 ## Data Exposed in Prometheus Labels
 

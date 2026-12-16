@@ -5,54 +5,42 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 )
 
-func TestVerbosityError(t *testing.T) {
-	err := Verbosity("error")
-	require.NoError(t, err)
-	require.NotNil(t, zap.L())
+func restoreLoggerAfterTest(t *testing.T) {
+	t.Helper()
+	previous := zap.L()
+	t.Cleanup(func() { zap.ReplaceGlobals(previous) })
 }
 
-func TestVerbosityInfo(t *testing.T) {
-	err := Verbosity("info")
-	require.NoError(t, err)
-	require.NotNil(t, zap.L())
-}
+func TestVerbosity(t *testing.T) {
+	tests := []struct {
+		name, input string
+		want        zapcore.Level
+	}{
+		{"debug", "debug", zap.DebugLevel},
+		{"info", "info", zap.InfoLevel},
+		{"warn", "warn", zap.WarnLevel},
+		{"warning", "warning", zap.WarnLevel},
+		{"error", "error", zap.ErrorLevel},
+		{"uppercase", "WARN", zap.WarnLevel},
+		{"mixed case", "DeBuG", zap.DebugLevel},
+		{"padded", " warn ", zap.WarnLevel},
+		{"unknown", "unknown_level", zap.InfoLevel},
+		{"typo", "deubg", zap.InfoLevel},
+		{"empty", "", zap.InfoLevel},
+		{"whitespace", "   ", zap.InfoLevel},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			restoreLoggerAfterTest(t)
 
-func TestVerbosityDebug(t *testing.T) {
-	err := Verbosity("debug")
-	require.NoError(t, err)
-	require.NotNil(t, zap.L())
-}
-
-func TestVerbosityInfoUppercase(t *testing.T) {
-	err := Verbosity("INFO")
-	require.NoError(t, err)
-	require.NotNil(t, zap.L())
-}
-
-func TestVerbosityDebugMixedCase(t *testing.T) {
-	err := Verbosity("DeBuG")
-	require.NoError(t, err)
-	require.NotNil(t, zap.L())
-}
-
-func TestVerbosityUnknown(t *testing.T) {
-	err := Verbosity("unknown_level")
-	require.NoError(t, err)
-	require.NotNil(t, zap.L())
-}
-
-func TestVerbosityEmpty(t *testing.T) {
-	err := Verbosity("")
-	require.NoError(t, err)
-	require.NotNil(t, zap.L())
-}
-
-func TestVerbosityInvalid(t *testing.T) {
-	err := Verbosity("invalid")
-	require.NoError(t, err)
-	require.NotNil(t, zap.L())
+			require.NoError(t, Verbosity(tt.input))
+			require.Equal(t, tt.want, zap.L().Level())
+			require.Equal(t, tt.want == zap.DebugLevel, zap.L().Core().Enabled(zap.DebugLevel))
+		})
+	}
 }
 
 func TestInfoLevelConstant(t *testing.T) {
@@ -60,30 +48,35 @@ func TestInfoLevelConstant(t *testing.T) {
 }
 
 func TestSetHandlerInfoLevel(t *testing.T) {
+	restoreLoggerAfterTest(t)
 	err := setHandler(zap.InfoLevel)
 	require.NoError(t, err)
 }
 
 func TestSetHandlerDebugLevel(t *testing.T) {
+	restoreLoggerAfterTest(t)
 	err := setHandler(zap.DebugLevel)
 	require.NoError(t, err)
 }
 
 func TestSetHandlerErrorLevel(t *testing.T) {
+	restoreLoggerAfterTest(t)
 	err := setHandler(zap.ErrorLevel)
 	require.NoError(t, err)
 }
 
 func TestLoggerAfterVerbositySet(t *testing.T) {
-	levels := []string{"error", "info", "debug"}
+	levels := []string{"error", "warn", "info", "debug"}
 
 	for _, level := range levels {
 		t.Run(level, func(t *testing.T) {
+			restoreLoggerAfterTest(t)
 			err := Verbosity(level)
 			require.NoError(t, err)
 
 			zap.L().Info("test message", zap.String("level", level))
 			zap.L().Debug("debug message")
+			zap.L().Warn("warning message")
 			zap.L().Error("error message")
 		})
 	}

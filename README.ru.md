@@ -128,7 +128,7 @@ docker pull frzq/sip-exporter:1.11.3
 Переменные окружения:
 * `SIP_EXPORTER_INTERFACE` — один или несколько сетевых интерфейсов через запятую (обязательно). Примеры: `eth0`, `eth0,eth1,eth2`.
 * `SIP_EXPORTER_HTTP_PORT` — HTTP-порт для Prometheus (по умолчанию 10047)
-* `SIP_EXPORTER_LOGGER_LEVEL` — уровень логирования: `error`, `info` или `debug` (по умолчанию `info`). Debug-логи содержат raw SIP payload; используйте их только в контролируемой среде. Любое другое значение сейчас включает debug-логирование.
+* `SIP_EXPORTER_LOGGER_LEVEL` — уровень логирования. Допустимые значения — `debug`, `info`, `warn`, `warning` и `error`. Регистр и пробелы по краям не учитываются. Если значение не задано или не распознано, используется `info`. В режиме `debug` в лог попадают исходные SIP-сообщения. Используйте этот режим только в контролируемой среде.
 * `SIP_EXPORTER_SIP_PORTS` — один или несколько SIP-портов через запятую (по умолчанию 5060; до 3 на интерфейс). Через `;` — наборы для каждого интерфейса: `5060,5062;5060,5061`.
 * `SIP_EXPORTER_OBJECT_FILE_PATH` — путь к eBPF-объектному файлу (по умолчанию /usr/local/bin/sip.o)
 * `SIP_EXPORTER_CARRIERS_CONFIG` — путь к YAML-конфигурации carriers (опционально, см. [`examples/carriers.yaml`](examples/carriers.yaml))

@@ -127,7 +127,7 @@ docker pull frzq/sip-exporter:1.11.3
 Environment variables:
 * `SIP_EXPORTER_INTERFACE` - one or more network interfaces, comma-separated (required). Examples: `eth0`, `eth0,eth1,eth2`.
 * `SIP_EXPORTER_HTTP_PORT` - http port for prometheus (default 10047)
-* `SIP_EXPORTER_LOGGER_LEVEL` - log level: `error`, `info`, or `debug` (default `info`). Debug logs include raw SIP payloads; use only in controlled environments. Any other value currently enables debug logging.
+* `SIP_EXPORTER_LOGGER_LEVEL` - log level. Accepted values are `debug`, `info`, `warn`, `warning`, and `error`. Case and surrounding whitespace are ignored. Missing or unrecognized values default to `info`. Debug logs include raw SIP payloads. Use `debug` only in controlled environments.
 * `SIP_EXPORTER_SIP_PORTS` - one or more SIP ports, comma-separated (default 5060; up to 3 per interface). Use `;` for per-interface sets: `5060,5062;5060,5061`.
 * `SIP_EXPORTER_OBJECT_FILE_PATH` - path to eBPF object file (default /usr/local/bin/sip.o)
 * `SIP_EXPORTER_CARRIERS_CONFIG` - path to carriers YAML config (optional, see [`examples/carriers.yaml`](examples/carriers.yaml))
