@@ -1710,6 +1710,15 @@ func (e *exporter) handle200OKResponse(
 	}
 }
 
+func (e *exporter) initialCallerTag(key inviteSDPKey) string {
+	e.inviteTransactionMu.Lock()
+	defer e.inviteTransactionMu.Unlock()
+	if e.inviteTransactions[key].initial {
+		return key.fromTag
+	}
+	return ""
+}
+
 func (e *exporter) handleInvite200OK(
 	carrier, uaType, sourceCountry, direction string,
 	packet dto.Packet, isReinvite bool,
@@ -1739,11 +1748,7 @@ func (e *exporter) handleInvite200OK(
 		carrier, uaType, sourceCountry, direction = dialog.Carrier, dialog.UAType, dialog.SourceCountry, dialog.Direction
 	} else {
 		key := inviteSDPKey{callID: callID, cseqID: string(packet.CSeq.ID), fromTag: string(packet.From.Tag)}
-		e.inviteTransactionMu.Lock()
-		if e.inviteTransactions[key].initial {
-			callerTag = key.fromTag
-		}
-		e.inviteTransactionMu.Unlock()
+		callerTag = e.initialCallerTag(key)
 		zap.L().Debug("create sip dialog",
 			zap.String("session", dialogID),
 			zap.Int("expires_sec", expires))

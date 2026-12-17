@@ -415,6 +415,20 @@ func (entry *streamEntry) recordDirection(matchedBy string) {
 	}
 }
 
+func (t *Tracker) markSharedOwners(ep, src binaryEndpointKey, matchedBy string) {
+	owners := t.mediaOwners[ep]
+	if len(owners) <= 1 {
+		return
+	}
+	// Keep the ambiguity even after the other owners leave.
+	for _, owner := range owners {
+		t.callRTP[owner].ambiguousLegs = true
+	}
+	if matchedBy == matchedByDst {
+		t.markSharedSource(src, ep)
+	}
+}
+
 // A changed SSRC or expired stream can hide the original owner. A unique
 // source identifies it without changing destination-first stream correlation.
 func (t *Tracker) markSharedSource(src, dst binaryEndpointKey) {
@@ -683,14 +697,8 @@ func (t *Tracker) observe(
 		t.dialogRTPObserved[labels.CallID] = true
 	}
 
-	if entry.revision.shared != 0 && len(t.mediaOwners[ep]) > 1 {
-		// Keep the ambiguity even after the other owners leave.
-		for _, owner := range t.mediaOwners[ep] {
-			t.callRTP[owner].ambiguousLegs = true
-		}
-		if matchedBy == matchedByDst {
-			t.markSharedSource(src, dst)
-		}
+	if entry.revision.shared != 0 {
+		t.markSharedOwners(ep, src, matchedBy)
 	}
 	if entry.labels.CallID != labels.CallID {
 		entry.leg = 0
