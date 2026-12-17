@@ -1,9 +1,11 @@
 package exporter
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -13,6 +15,7 @@ import (
 	"github.com/aibudaevv/sip-exporter/internal/dto"
 	"github.com/aibudaevv/sip-exporter/internal/mediatracker"
 	"github.com/aibudaevv/sip-exporter/internal/rtp"
+	"github.com/aibudaevv/sip-exporter/internal/sdp"
 	"github.com/aibudaevv/sip-exporter/internal/service"
 )
 
@@ -51,7 +54,7 @@ func (d *blockingCleanupDialoger) Cleanup() []service.CleanupResult {
 	return results
 }
 
-func (d *blockingRefreshDialoger) Refresh(dialogID string, expiresAt time.Time) bool {
+func (d *blockingRefreshDialoger) Refresh(dialogID string, expiresAt time.Time) (service.DialogParams, bool) {
 	close(d.started)
 	<-d.continueRefresh
 	return d.Dialoger.Refresh(dialogID, expiresAt)
@@ -636,7 +639,8 @@ func TestRTPMetricHandlePreservesPacketOutcomes(t *testing.T) {
 			}
 
 			require.Equal(t, 1, mm.rtpBindCalls)
-			require.Equal(t, [][5]string{{"carrier-a", "yealink", "PCMU", "US", "inbound"}}, mm.rtpBindLabels)
+			wantLabels := [][6]string{{"carrier-a", "yealink", "PCMU", "US", "inbound", "unknown"}}
+			require.Equal(t, wantLabels, mm.rtpBindLabels)
 			require.Equal(t, tt.wantPackets, mm.rtpPacketsCalls)
 			require.Equal(t, tt.wantPDVSamples, mm.rtpPDVCalls)
 			if tt.wantPDVSamples > 0 {
@@ -796,7 +800,7 @@ func TestExplicitMediaEndpointTransfersLearnedAliasOwnership(t *testing.T) {
 	require.NoError(t, err)
 
 	e.mediaLifecycleMu.Lock()
-	e.registerMediaEndpoints([]byte(mediaSDP("10.0.0.1", 4100)), sampleMediaLabels("call-2"))
+	e.registerMediaEndpoints(sdp.Parse([]byte(mediaSDP("10.0.0.1", 4100))), sampleMediaLabels("call-2"))
 	e.mediaLifecycleMu.Unlock()
 
 	labels, ok := e.mediaTracker.Lookup("10.0.0.1", 4100)
@@ -1124,6 +1128,506 @@ func TestIsRTCPPayload(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			require.Equal(t, tt.want, isRTCPPayload(tt.payload))
+		})
+	}
+}
+
+func TestRTPMediaLegCache(t *testing.T) {
+	m := &mockMetricser{}
+	e := newFasTestExporter(m, time.Hour)
+	e.observeInviteTransaction(dto.Packet{CallID: []byte("call"), From: dto.From{Tag: []byte("from-tag")}}, false)
+	e.storeInviteSDP("call", "", []byte(fasSdpOffer), "from-tag")
+	require.NoError(t, e.handleInvite200OK("a", "", "", "inbound", fasInvite200OK("call", fasSdpNormal), false))
+	a, b := net.IPv4(10, 0, 0, 2), net.IPv4(10, 0, 0, 1)
+	for _, seq := range []uint16{1, 2, 3} {
+		e.pktTimestamp = time.Unix(1000, 0).Add(time.Duration(seq) * 20 * time.Millisecond)
+		_, err := e.handleRTP(a, 5004, b, 5004, makeRTPPayloadSeqTimestamp(1, seq, uint32(seq)*160))
+		require.NoError(t, err)
+	}
+	for _, seq := range []uint16{1, 3} {
+		e.pktTimestamp = time.Unix(1000, 0).Add(time.Duration(seq) * 36 * time.Millisecond)
+		_, err := e.handleRTP(b, 5004, a, 5004, makeRTPPayloadSeqTimestamp(1, seq, uint32(seq)*160))
+		require.NoError(t, err)
+	}
+	require.Equal(t, 2, m.rtpBindCalls)
+	require.Equal(t, "caller_to_callee", m.rtpBindLabels[0][5])
+	require.Equal(t, "callee_to_caller", m.rtpBindLabels[1][5])
+	require.Equal(t, 5, m.rtpPacketsCalls)
+	require.Equal(t, uint64(1), m.rtpLossValue)
+	streams := e.mediaTracker.Snapshot()
+	require.Len(t, streams, 2)
+	for _, stream := range streams {
+		if stream.Leg == mediatracker.CallerToCallee {
+			require.Zero(t, stream.JitterMs)
+			require.InDelta(t, 4.4093, stream.MOS, 0.0001)
+			continue
+		}
+		require.Equal(t, mediatracker.CalleeToCaller, stream.Leg)
+		require.InDelta(t, 2, stream.JitterMs, 0.0001)
+		require.Less(t, stream.MOS, 2.0)
+	}
+}
+
+func TestRTPNegotiatedDirection(t *testing.T) {
+	const (
+		fwd      = mediatracker.CallerToCallee
+		rev      = mediatracker.CalleeToCaller
+		both     = fwd | rev
+		send     = "a=sendonly\r\n"
+		recv     = "a=recvonly\r\n"
+		inactive = "a=inactive\r\n"
+		extra    = "m=audio 5010 RTP/AVP 0\r\na=rtcp:5011\r\n"
+		rejected = "m=audio 0 RTP/AVP 0\r\na=rtcp:6011\r\n"
+	)
+	observed := mediatracker.RTPDialogResult{MediaExpected: true, RTPObserved: true}
+	oneWay := mediatracker.RTPDialogResult{MediaExpected: true, RTPObserved: true, OneWay: true}
+	tests := []struct {
+		name, offer, answer string
+		forward, reverse    bool
+		want                mediatracker.RTPDialogResult
+		expected, seen      mediatracker.MediaLeg
+	}{
+		{"sendonly to recvonly", send, recv, true, false, observed, fwd, fwd},
+		{"sendrecv missing reverse", "", "", true, false, oneWay, both, fwd},
+		{"sendrecv missing forward", "", "", false, true, oneWay, both, rev},
+		{"sendrecv both", "", "", true, true, observed, both, both},
+		{"recvonly to sendonly", recv, send, false, true, observed, rev, rev},
+		{"default to recvonly", "", recv, true, false, observed, fwd, fwd},
+		{"default to sendonly", "", send, false, true, observed, rev, rev},
+		{"unexpected reverse", send, recv, false, true, oneWay, fwd, 0},
+		{"unexpected forward", recv, send, true, false, oneWay, rev, 0},
+		{"both", send, recv, true, true, observed, fwd, fwd},
+		{"missing", send, recv, false, false, mediatracker.RTPDialogResult{MediaExpected: true}, fwd, 0},
+		{"no packets", "", "", false, false, mediatracker.RTPDialogResult{MediaExpected: true}, both, 0},
+		{"inactive", "", inactive, false, false, mediatracker.RTPDialogResult{}, 0, 0},
+		{"invalid answer", send, send, true, false, oneWay, 0, 0},
+		{"multiple audio", send + extra, recv, true, false, oneWay, 0, 0},
+		{"partial rejection forward", send + extra, recv + rejected, true, false, observed, fwd, fwd},
+		{"partial rejection reverse", send + extra, recv + rejected, false, true, oneWay, fwd, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := newSDPCSeqTestExporter()
+			offer := inviteSDPMessage("call", "1", "", mediaSDP("10.0.0.1", 5004)+tt.offer)
+			require.NoError(t, e.handleMessage("carrier", "", offer))
+			answer := inviteSDPResponse("call", "1", mediaSDP("10.0.0.2", 5006)+tt.answer)
+			require.NoError(t, e.handleMessage("carrier", "", answer))
+			if tt.answer == recv+rejected {
+				require.Equal(t, map[rtpEndpointKey]uint{
+					{IP: 0x0A000001, Port: 5004}: 1, {IP: 0x0A000001, Port: 5005}: 1,
+					{IP: 0x0A000002, Port: 5006}: 1, {IP: 0x0A000002, Port: 5007}: 1,
+				}, e.rtpEndpointRefs)
+			}
+			a, b := net.IPv4(10, 0, 0, 1), net.IPv4(10, 0, 0, 2)
+			if tt.forward {
+				_, err := e.handleRTP(a, 5004, b, 5006, makeRTPPayload(1))
+				require.NoError(t, err)
+			}
+			if tt.reverse {
+				_, err := e.handleRTP(b, 5006, a, 5004, makeRTPPayload(2))
+				require.NoError(t, err)
+			}
+			require.NoError(t, e.handleMessage("carrier", "", answer))
+			result, _ := e.unregisterMedia("call", true)
+			tt.want.ExpectedLegs, tt.want.ObservedLegs = tt.expected, tt.seen
+			require.Equal(t, tt.want, result)
+			require.Empty(t, e.rtpEndpointRefs)
+		})
+	}
+}
+
+func TestFASOfferAvailability(t *testing.T) {
+	const (
+		second = "m=audio 5006 RTP/AVP 0\r\n"
+		fqdn   = "c=IN IP4 media.example.org\r\n"
+	)
+	reject := strings.Replace(fasSdpNormal, "5004", "0", 1) + second
+	tests := []struct {
+		name, offer, answer string
+		port                uint16
+		initial, callerFAS  int
+	}{
+		{"no offer", "", fasSdpNormal, 5004, 1, 0},
+		{"both endpoints", fasSdpOffer, fasSdpNormal, 5004, 1, 1},
+		{"offer only", fasSdpOffer, fasSdpNormal + fqdn, 5004, 1, 1},
+		{"rejected then IPv4", fasSdpOffer + second, reject, 5006, 1, 1},
+		{"rejected then FQDN", fasSdpOffer + second + fqdn, reject, 5006, 1, 1},
+		{"FQDN", fasSdpOffer + fqdn, fasSdpNormal, 5004, 1, 1},
+		{"invalid PT", strings.Replace(fasSdpOffer, "AVP 0", "AVP 0 256", 1), fasSdpNormal, 5004, 1, 1},
+		{"IPv6", fasSdpOffer + "c=IN IP6 2001:db8::1\r\n", fasSdpNormal, 5004, 1, 1},
+		{"range", strings.Replace(fasSdpOffer, "5004", "5004/2", 1), fasSdpNormal, 5004, 1, 1},
+		{"neither endpoint", fasSdpOffer + fqdn, fasSdpNormal + fqdn, 5004, 0, 0},
+	}
+	caller, callee := net.IPv4(10, 0, 0, 2), net.IPv4(10, 0, 0, 1)
+	for _, tt := range tests {
+		invite := append(inviteMessage("call", "1", ""), []byte("Content-Length: 0\r\n\r\n")...)
+		if tt.offer != "" {
+			invite = inviteSDPMessage("call", "1", "", tt.offer)
+		}
+		for _, flow := range []struct {
+			name     string
+			src, dst net.IP
+			wantFAS  int
+		}{
+			{"caller", caller, callee, tt.callerFAS},
+			{"callee", callee, caller, 0},
+		} {
+			for _, path := range []string{"sweep", "bye"} {
+				t.Run(tt.name+"/"+flow.name+"/"+path, func(t *testing.T) {
+					mm := &mockMetricser{}
+					e := newFasTestExporter(mm, time.Second)
+					now := time.Unix(1000, 0)
+					e.fasTracker.SetNow(func() time.Time { return now })
+					require.NoError(t, e.handleMessage("carrier", "", invite))
+					require.NoError(t, e.handleMessage("carrier", "", inviteSDPResponse("call", "1", tt.answer)))
+					require.Equal(t, tt.initial, e.fasTracker.Size())
+					_, err := e.handleRTP(flow.src, tt.port, flow.dst, tt.port, fasRTPPacket(1))
+					require.NoError(t, err)
+					require.Equal(t, tt.initial, e.fasTracker.Size())
+					_, err = e.handleRTP(flow.src, tt.port, flow.dst, tt.port, fasRTPPacket(2))
+					require.NoError(t, err)
+					require.Equal(t, tt.initial, e.mediaTracker.StreamCount())
+					require.Equal(t, flow.wantFAS, e.fasTracker.Size())
+					now = now.Add(10 * time.Second)
+					if path == "sweep" {
+						e.fasTracker.sweep(mm)
+						require.Equal(t, flow.wantFAS, mm.fasCalls)
+					}
+					require.NoError(t, e.handleMessage("carrier", "", makeBye200OK("call", "from-tag", "to-tag")))
+					require.Equal(t, flow.wantFAS, mm.fasCalls)
+					require.Zero(t, e.fasTracker.Size())
+					require.Empty(t, e.fasTracker.offer)
+					require.Empty(t, e.rtpEndpointRefs)
+					require.Zero(t, e.mediaTracker.StreamCount())
+				})
+			}
+		}
+	}
+}
+
+func TestFASOfferAvailabilityReinvite(t *testing.T) {
+	const fqdn = "c=IN IP4 media.example.org\r\n"
+	for _, finish := range []string{"answer source", "offer destination", "inactive"} {
+		t.Run(finish, func(t *testing.T) {
+			mm := &mockMetricser{}
+			e := newFasTestExporter(mm, time.Second)
+			start := time.Unix(1000, 0)
+			now := start
+			e.fasTracker.SetNow(func() time.Time { return now })
+			send := func(msg []byte) {
+				t.Helper()
+				require.NoError(t, e.handleMessage("carrier", "", msg))
+			}
+			revise := func(seq, offer, answer string) {
+				t.Helper()
+				send(inviteSDPMessage("call", seq, "to-tag", offer))
+				send(inviteSDPResponse("call", seq, answer))
+			}
+			checkTimer := func() {
+				t.Helper()
+				entry := e.fasTracker.entries["call"]
+				require.Equal(t, start, entry.createdAt)
+				require.Equal(t, start.Add(fasByeFloor), entry.byeFloor)
+				require.Equal(t, start.Add(time.Second+fasSRTPGrace), entry.deadline)
+			}
+			send(inviteSDPMessage("call", "1", "", fasSdpOffer))
+			send(inviteSDPResponse("call", "1", fasSdpNormal))
+			require.Equal(t, start.Add(time.Second), e.fasTracker.entries["call"].deadline)
+			now = now.Add(500 * time.Millisecond)
+			revise("2", fasSdpOffer+fqdn, fasSdpSRTP)
+			send(inviteSDPResponse("call", "2", fasSdpSRTP))
+			checkTimer()
+			requireEndpoint(t, e, "10.0.0.2", 5004, false)
+			require.Len(t, e.rtpEndpointRefs, 2)
+			caller, callee := net.IPv4(10, 0, 0, 2), net.IPv4(10, 0, 0, 1)
+			for _, seq := range []uint16{1, 2} {
+				// NAT changed the only advertised source port. Neither endpoint matches.
+				_, err := e.handleRTP(callee, 6000, caller, 5004, fasRTPPacket(seq))
+				require.NoError(t, err)
+			}
+			require.Zero(t, e.mediaTracker.StreamCount())
+			require.Equal(t, 1, e.fasTracker.Size())
+			sendRTP := func(src, dst net.IP, seq uint16) {
+				t.Helper()
+				_, err := e.handleRTP(src, 5004, dst, 5004, fasRTPPacket(seq))
+				require.NoError(t, err)
+			}
+			sendRTP(callee, caller, 1)
+			sendRTP(callee, caller, 1)
+			require.Equal(t, 1, e.fasTracker.Size())
+			if finish == "answer source" {
+				sendRTP(callee, caller, 2)
+			} else {
+				revise("3", fasSdpOffer+fqdn, fasSdpNormal+fqdn)
+				checkTimer()
+				require.Empty(t, e.rtpEndpointRefs)
+				require.Contains(t, e.fasTracker.offer["call"], fasEndpoint{ip: 0x0A000001, port: 5004})
+				require.True(t, e.fasTracker.entries["call"].answerOnly)
+				revise("4", fasSdpOffer2, fasSdpNormal)
+				checkTimer()
+				caller = net.IPv4(10, 0, 0, 3)
+				sendRTP(caller, callee, 1)
+				sendRTP(caller, callee, 2)
+				require.Equal(t, 1, e.fasTracker.Size())
+				if finish == "inactive" {
+					revise("5", fasSdpOffer2, fasSdpNormal+"a=inactive\r\n")
+					require.Empty(t, e.rtpEndpointRefs)
+				} else {
+					sendRTP(callee, caller, 1)
+					sendRTP(callee, caller, 2)
+				}
+			}
+			require.Zero(t, e.fasTracker.Size())
+			require.Empty(t, e.fasTracker.offer)
+			revise("6", fasSdpOffer, fasSdpNormal)
+			require.Len(t, e.rtpEndpointRefs, 4)
+			require.Zero(t, e.fasTracker.Size())
+			send(makeBye200OK("call", "from-tag", "to-tag"))
+			require.Zero(t, mm.fasCalls)
+			require.Empty(t, e.rtpEndpointRefs)
+		})
+	}
+}
+
+func TestRTPInactiveFAS(t *testing.T) {
+	const sessionHold = "v=0\r\nc=IN IP4 10.0.0.1\r\na=inactive\r\nm=audio 5004 RTP/AVP 0\r\n"
+	const (
+		offerHold   = "v=0\r\nc=IN IP4 10.0.0.2\r\na=inactive\r\nm=audio 5004 RTP/AVP 0\r\n"
+		second      = "m=audio 5006 RTP/AVP 8\r\n"
+		rejected    = "m=audio 0 RTP/AVP 8\r\n"
+		rejectFirst = "v=0\r\nc=IN IP4 10.0.0.1\r\nm=audio 0 RTP/AVP 0\r\n"
+		idle        = fasSdpNormal + "a=inactive\r\n"
+		fqdn        = "c=IN IP4 media.example.org\r\n"
+		ipv6        = "c=IN IP6 ::\r\n"
+		multi       = "m=audio 5010/2 RTP/AVP 8\r\n"
+	)
+	tests := []struct {
+		name, offer, answer  string
+		reinvite             bool
+		wantFAS, wantMissing int
+	}{
+		{"both inactive", offerHold + second, sessionHold + second, true, 0, 0},
+		{"inactive then rejected", offerHold + second, sessionHold + rejected, true, 0, 0},
+		{"rejected on both sides", offerHold + rejected, sessionHold + rejected, true, 0, 0},
+		{"rejected then inactive", fasSdpOffer + second, rejectFirst + second + "a=inactive\r\n", true, 0, 0},
+		{"both rejected", fasSdpOffer + second, rejectFirst + rejected, true, 0, 0},
+		{"omitted second", offerHold + second, sessionHold, true, 1, 0},
+		{"rejected IPv4", fasSdpOffer + second, idle + rejected, true, 0, 0},
+		{"separator space", fasSdpOffer + second, idle + "m=audio 0 RTP/AVP 8 96\r\n", true, 0, 0},
+		{"separator VT", fasSdpOffer + second, idle + "m=audio 0 RTP/AVP 8\v96\r\n", true, 1, 1},
+		{"separator FF", fasSdpOffer + second, idle + "m=audio 0 RTP/AVP 8\f96\r\n", true, 1, 1},
+		{"separator NBSP", fasSdpOffer + second, idle + "m=audio 0 RTP/AVP 8\u00a096\r\n", true, 1, 1},
+		{"rejected FQDN", fasSdpOffer + second, idle + rejected + fqdn, true, 0, 0},
+		{"rejected IPv6", fasSdpOffer + second, idle + rejected + ipv6, true, 0, 0},
+		{"omitted IPv4", fasSdpOffer + second, idle, true, 1, 1},
+		{"omitted FQDN", fasSdpOffer + second + fqdn, idle, true, 1, 0},
+		{"active FQDN", fasSdpOffer + second + fqdn, idle + second + fqdn, true, 1, 0},
+		{"active IPv6", fasSdpOffer + second + ipv6, idle + second + ipv6, true, 1, 0},
+		{"active port range", fasSdpOffer + multi, idle + multi, true, 1, 0},
+		{"rejected port range", fasSdpOffer + multi, idle + rejected, true, 0, 0},
+		{"inactive port range", fasSdpOffer + multi, idle + second + "a=inactive\r\n", true, 0, 0},
+		{"overflow offer", fasSdpOffer + "m=audio 65534/3 RTP/AVP 8", idle + rejected, true, 1, 0},
+		{"overflow answer", fasSdpOffer + second, idle + "m=audio 65534/3 RTP/AVP 8\r\na=inactive\r\n", true, 1, 1},
+		{"invalid protocol", fasSdpOffer + second, idle + "m=audio 0 / 8", true, 1, 1},
+		{"invalid format", fasSdpOffer + second, idle + "m=audio 0 RTP/AVP a=sendrecv", true, 1, 1},
+		{"invalid payload type", fasSdpOffer + second, idle + "m=audio 0 RTP/AVP 256", true, 1, 1},
+		{"truncated rejection", fasSdpOffer + second, idle + "m=audio 0", true, 1, 1},
+		{"missing format", fasSdpOffer + second, idle + "m=audio 0 RTP/AVP", true, 1, 1},
+		{"invalid port", fasSdpOffer, idle + "m=audio -1 RTP/AVP 8", true, 1, 0},
+		{"invalid count", fasSdpOffer + "m=audio 5010/0 RTP/AVP 8", idle, true, 1, 0},
+		{"initial FQDN", fasSdpOffer + fqdn, fasSdpNormal + fqdn, false, 0, 0},
+		{"second remains active", fasSdpOffer + second, rejectFirst + second, true, 1, 1},
+		{"initial hold", fasSdpOffer, sessionHold, false, 0, 0},
+		{"inactive on zero address", fasSdpOffer, fasSdpHeld + "a=inactive\r\n", true, 0, 0},
+		{"conflicting answer", fasSdpOffer, fasSdpNormal + "a=inactive\r\na=sendrecv\r\n", true, 1, 1},
+		{"conflicting answer reversed", fasSdpOffer, fasSdpNormal + "a=sendrecv\r\na=inactive\r\n", true, 1, 1},
+		{"zero offer media inactive", fasSdpHeld, fasSdpNormal + "a=inactive\r\n", true, 0, 0},
+		{"zero offer session inactive", fasSdpHeld, sessionHold, true, 0, 0},
+		{"zero offer active answer", fasSdpHeld, fasSdpNormal, true, 1, 1},
+		{"hold clears pending", fasSdpOffer, sessionHold, true, 0, 0},
+		{"override restores audio", fasSdpOffer, sessionHold + "a=sendrecv\r\n", false, 1, 1},
+		{"active recvonly still tracked", fasSdpOffer, fasSdpNormal + "a=recvonly\r\n", false, 1, 1},
+	}
+	for _, tt := range tests {
+		for _, path := range []string{"sweep", "bye"} {
+			t.Run(tt.name+"/"+path, func(t *testing.T) {
+				m := &mockMetricser{}
+				e := newFasTestExporter(m, time.Second)
+				start := time.Unix(1000, 0)
+				e.fasTracker.SetNow(func() time.Time { return start })
+				if tt.reinvite {
+					e.storeInviteSDP("call", "", []byte(fasSdpOffer), "from-tag")
+					initial := fasInvite200OK("call", fasSdpNormal)
+					require.NoError(t, e.handleInvite200OK("a", "", "", "", initial, false))
+					require.Equal(t, 1, e.fasTracker.Size())
+					require.Len(t, e.rtpEndpointRefs, 4)
+				}
+				e.storeInviteSDP("call", "", []byte(tt.offer), "from-tag")
+				answer := fasInvite200OK("call", tt.answer)
+				require.NoError(t, e.handleInvite200OK("a", "", "", "", answer, tt.reinvite))
+				require.Equal(t, tt.wantFAS, e.fasTracker.Size())
+				for key := range e.rtpEndpointRefs {
+					require.NotZero(t, key.IP)
+				}
+				switch {
+				case tt.wantMissing == 0:
+					require.Empty(t, e.rtpEndpointRefs)
+				case tt.offer == fasSdpHeld, strings.HasPrefix(tt.answer, idle):
+					require.Len(t, e.rtpEndpointRefs, 2)
+				}
+				e.fasTracker.SetNow(func() time.Time { return start.Add(10 * time.Second) })
+				if path == "sweep" {
+					e.fasTracker.sweep(m)
+					require.Equal(t, tt.wantFAS, m.fasCalls)
+				}
+				require.NoError(t, e.handleBye200OK(answer, ""))
+				require.Equal(t, tt.wantFAS, m.fasCalls)
+				require.Equal(t, tt.wantMissing, m.missingRTPCalls)
+				require.Zero(t, m.oneWayCalls)
+				require.Zero(t, e.fasTracker.Size())
+				require.Empty(t, e.rtpEndpointRefs)
+			})
+		}
+	}
+}
+
+func TestRTPMidDialogStart(t *testing.T) {
+	for _, tt := range []struct {
+		name, tag string
+		noOffer   bool
+	}{
+		{"with offer", ";tag=to-tag", false},
+		{"without offer", ";tag=to-tag", true},
+		{"spaced tag", "; tag = to-tag", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			e := newFasTestExporter(&mockMetricser{}, time.Hour)
+			for _, cseq := range []string{"8", "9"} {
+				offer := inviteSDPMessage("call", cseq, "to-tag", mediaSDP("10.0.0.1", 5004))
+				if tt.noOffer && cseq == "8" {
+					offer = append(inviteMessage("call", cseq, "to-tag"), '\r', '\n')
+				}
+				if cseq == "8" {
+					offer = bytes.Replace(offer, []byte(";tag=to-tag"), []byte(tt.tag), 1)
+				}
+				require.NoError(t, e.handleMessage("c", "", offer))
+				answer := inviteSDPResponse("call", cseq, mediaSDP("10.0.0.2", 5006))
+				require.NoError(t, e.handleMessage("c", "", answer))
+				require.Equal(t, 1, e.services.dialoger.Size())
+				_, err := e.handleRTP(net.IPv4(10, 0, 0, 1), 5004, net.IPv4(10, 0, 0, 2), 5006, makeRTPPayload(3))
+				require.NoError(t, err)
+				streams := e.mediaTracker.Snapshot()
+				require.Len(t, streams, 1)
+				require.Zero(t, streams[0].Leg, cseq)
+			}
+			result, _ := e.unregisterMedia("call", true)
+			require.True(t, result.RTPObserved)
+			require.Zero(t, result.ExpectedLegs)
+			require.Zero(t, result.ObservedLegs)
+		})
+	}
+}
+
+type legOutcomeMetrics struct {
+	mockMetricser
+
+	missing []string
+}
+
+func (m *legOutcomeMetrics) RTPLegOutcome(_, _, _, _, leg string, observed bool) {
+	if !observed {
+		m.missing = append(m.missing, leg)
+	}
+}
+
+func TestRTPForkBye(t *testing.T) {
+	m := &legOutcomeMetrics{}
+	e := newFasTestExporter(&m.mockMetricser, time.Hour)
+	e.services.metricser = m
+	send := func(msg []byte) {
+		t.Helper()
+		require.NoError(t, e.handleMessage("c", "", msg))
+	}
+	send(inviteSDPMessage("call", "1", "", mediaSDP("10.0.0.1", 5004)))
+	send(inviteSDPResponse("call", "1", mediaSDP("10.0.0.2", 5006)))
+	other := inviteSDPResponse("call", "1", mediaSDP("10.0.0.3", 5008))
+	send(bytes.ReplaceAll(other, []byte("tag=to-tag"), []byte("tag=other")))
+	send(makeBye200OK("call", "from-tag", "other"))
+	require.Equal(t, 1, e.services.dialoger.Size())
+	requireEndpoint(t, e, "10.0.0.2", 5006, true)
+	requireEndpoint(t, e, "10.0.0.3", 5008, false)
+	require.Equal(t, 1, e.fasTracker.Size())
+	require.Empty(t, m.missing)
+	require.NotContains(t, e.closedInviteCalls, "call")
+
+	for range 2 {
+		send(makeBye200OK("call", "from-tag", "to-tag"))
+		require.Zero(t, e.services.dialoger.Size())
+		requireEndpoint(t, e, "10.0.0.2", 5006, false)
+		require.Zero(t, e.fasTracker.Size())
+		require.ElementsMatch(t, []string{"caller_to_callee", "callee_to_caller"}, m.missing)
+		require.Contains(t, e.closedInviteCalls, "call")
+	}
+}
+
+func TestRTPReinviteDirection(t *testing.T) {
+	const (
+		fwd = mediatracker.CallerToCallee
+		rev = mediatracker.CalleeToCaller
+	)
+	tests := []struct {
+		name, initial, next string
+		swap, wantOneWay    bool
+		expected, seen      mediatracker.MediaLeg
+	}{
+		{"hold music", "", "a=recvonly\r\n", false, false, fwd, fwd},
+		{"resume from hold", "a=inactive\r\n", "", false, true, fwd | rev, fwd},
+		{"resume from music", "a=recvonly\r\n", "", false, true, fwd | rev, fwd},
+		{"opposite initiator", "", "a=sendonly\r\n", true, false, fwd, fwd},
+		{"opposite initiator wrong direction", "", "a=recvonly\r\n", true, true, rev, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := newFasTestExporter(&mockMetricser{}, time.Hour)
+			e.storeInviteSDP("call", "", []byte(fasSdpOffer), "from-tag")
+			initial := fasInvite200OK("call", fasSdpNormal+tt.initial)
+			e.observeInviteTransaction(dto.Packet{CallID: initial.CallID, From: initial.From}, false)
+			require.NoError(t, e.handleInvite200OK("a", "", "", "inbound", initial, false))
+			offer, answer := fasSdpOffer, fasSdpNormal
+			if tt.swap {
+				offer, answer = answer, offer
+			}
+			next := fasInvite200OK("call", answer+tt.next)
+			if tt.swap {
+				next.From.Tag, next.To.Tag = next.To.Tag, next.From.Tag
+			}
+			e.storeInviteSDP("call", "", []byte(offer), string(next.From.Tag))
+			require.NoError(t, e.handleInvite200OK("b", "", "", "outbound", next, true))
+			require.Len(t, e.rtpEndpointRefs, 4)
+			if tt.initial == "a=inactive\r\n" {
+				require.Zero(t, e.fasTracker.Size())
+			}
+			_, err := e.handleRTP(net.IPv4(10, 0, 0, 2), 5004, net.IPv4(10, 0, 0, 1), 5004, makeRTPPayload(1))
+			require.NoError(t, err)
+			streams := e.mediaTracker.Snapshot()
+			require.Len(t, streams, 1)
+			require.Equal(t, fwd, streams[0].Leg)
+			require.Equal(t, "inbound", streams[0].Direction)
+			require.Equal(t, "a", streams[0].Carrier)
+			// A retransmitted answer without a cached offer leaves the revision intact.
+			require.NoError(t, e.handleInvite200OK("b", "", "", "outbound", next, true))
+			id, err := normalizeDialogID(next.CallID, next.From.Tag, next.To.Tag)
+			require.NoError(t, err)
+			_, refreshed := e.services.dialoger.Refresh(id, time.Now().Add(-time.Second))
+			require.True(t, refreshed)
+			expired := e.cleanupExpiredDialogs()
+			require.Len(t, expired, 1)
+			want := mediatracker.RTPDialogResult{MediaExpected: true, RTPObserved: true, OneWay: tt.wantOneWay}
+			want.ExpectedLegs, want.ObservedLegs = tt.expected, tt.seen
+			require.Equal(t, want, expired[0].rtp)
+			require.Empty(t, e.cleanupExpiredDialogs())
+			require.Empty(t, e.rtpEndpointRefs)
+			require.Zero(t, e.fasTracker.Size())
 		})
 	}
 }

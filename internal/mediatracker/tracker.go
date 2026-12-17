@@ -10,8 +10,8 @@ import (
 )
 
 const (
-	defaultClockRate   = 8000
-	aliasEndpointCount = 2
+	defaultClockRate  = 8000
+	pairEndpointCount = 2
 )
 
 const (
@@ -19,9 +19,48 @@ const (
 	matchedBySrc = "src"
 )
 
+// RTPRole is set only for a negotiated unidirectional audio pair.
+type RTPRole uint8
+
+const (
+	RoleUnknown RTPRole = iota
+	RoleSender
+	RoleReceiver
+)
+
+// MediaLeg identifies the direction of RTP relative to the original INVITE.
+// The zero value means unknown. Dialog summaries combine the two bits.
+type MediaLeg uint8
+
+const (
+	CallerToCallee MediaLeg = 1 << iota
+	CalleeToCaller
+)
+
+func (leg MediaLeg) String() string {
+	switch leg {
+	case CallerToCallee:
+		return "caller_to_callee"
+	case CalleeToCaller:
+		return "callee_to_caller"
+	default:
+		return "unknown"
+	}
+}
+
+type rtpEvidence uint8
+
+const (
+	expectedRTP rtpEvidence = 1 << iota
+	reverseRTP
+	ambiguousRTP
+)
+
 type (
 	// MediaLabels is the SIP-dialog context attached to a media endpoint via SDP.
 	MediaLabels struct {
+		Role          RTPRole
+		ReceiveLeg    MediaLeg // direction when this endpoint is the destination
 		Carrier       string
 		UAType        string
 		SourceCountry string
@@ -34,6 +73,7 @@ type (
 	// StreamStats is a point-in-time view of an RTP stream, used for metric export.
 	StreamStats struct {
 		SSRC             uint32
+		Leg              MediaLeg
 		Codec            string
 		Carrier          string
 		UAType           string
@@ -56,6 +96,7 @@ type (
 
 	// ObserveResult is the per-packet outcome of an RTP observation.
 	ObserveResult struct {
+		Leg                MediaLeg
 		Counted            bool    // packet counted as received (not duplicate/reorder)
 		Duplicate          bool    // packet is a duplicate (same sequence number)
 		Reorder            bool    // packet is out-of-order (seq < maxSeq, not duplicate)
@@ -77,9 +118,11 @@ type (
 
 	// RTPDialogResult is the per-dialog RTP summary returned at teardown.
 	RTPDialogResult struct {
+		ExpectedLegs  MediaLeg
+		ObservedLegs  MediaLeg
 		MediaExpected bool // at least 1 media endpoint was registered (SDP seen)
 		RTPObserved   bool // at least 1 RTP stream was active
-		OneWay        bool // 2+ endpoints registered but only 1 has RTP
+		OneWay        bool // unexpected one-way RTP in the current media revision
 	}
 
 	// MediaEndpoint identifies a registered RTP media endpoint (IP:port from SDP).
@@ -113,6 +156,16 @@ type (
 		ssrc     uint32
 	}
 
+	// A packet matching another dialog's stream can make the direction
+	// ambiguous without establishing an RTP stream for this revision.
+	revisionRTP struct {
+		endpoints          map[binaryEndpointKey]struct{}
+		evidence           rtpEvidence
+		expected, observed MediaLeg
+		ambiguousLegs      bool
+		shared             int // endpoints currently owned by multiple dialogs
+	}
+
 	// Tracker keeps per-flow RTP statistics and correlates RTP flows to SIP
 	// dialogs via the media-endpoint map (IP:port → labels) populated from SDP.
 	Tracker struct {
@@ -127,7 +180,7 @@ type (
 		rtcpMedia      map[binaryEndpointKey]rtcpMediaEntry // RTCP endpoints for BPF cleanup and RTCP→RTP correlation
 		rtcpOwners     map[binaryEndpointKey][]string
 		callRTCP       map[string]map[binaryEndpointKey]rtcpMediaEntry
-		callRTP        map[string]map[binaryEndpointKey]struct{} // per-CallID endpoints that ever had RTP (TTL-independent)
+		callRTP        map[string]*revisionRTP // independent of stream TTL
 
 		dialogRTPObserved map[string]bool
 
@@ -143,7 +196,9 @@ type (
 		codec        string
 		lastRTCP     time.Time // last RTCP arrival (TTL refresh only; does NOT affect jitter)
 		rtcpPrevLoss int32     // last RTCP cumulative-lost seen for this SSRC (delta tracking)
-		rtcpLossSeen bool      // whether an RTCP RR has established the loss baseline
+		revision     *revisionRTP
+		leg          MediaLeg
+		rtcpLossSeen bool // whether an RTCP RR has established the loss baseline
 	}
 
 	// RTCPContext is the resolved context of an RTP stream needed to emit RTCP
@@ -168,7 +223,7 @@ func NewTracker(ttl time.Duration) *Tracker {
 		rtcpMedia:      make(map[binaryEndpointKey]rtcpMediaEntry),
 		rtcpOwners:     make(map[binaryEndpointKey][]string),
 		callRTCP:       make(map[string]map[binaryEndpointKey]rtcpMediaEntry),
-		callRTP:        make(map[string]map[binaryEndpointKey]struct{}),
+		callRTP:        make(map[string]*revisionRTP),
 
 		dialogRTPObserved: make(map[string]bool),
 
@@ -191,6 +246,14 @@ func (t *Tracker) SetTTL(ttl time.Duration) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.ttl = ttl
+}
+
+// ExpectedLeg returns the direction expected at this receiver, or zero for a sender or unknown leg.
+func (labels MediaLabels) ExpectedLeg() MediaLeg {
+	if labels.Role == RoleSender {
+		return 0
+	}
+	return labels.ReceiveLeg
 }
 
 // Register associates a media endpoint (IP:port) with SIP-dialog labels and
@@ -224,10 +287,19 @@ func (t *Tracker) Register(ip string, port uint16, labels MediaLabels) RegisterR
 	}
 	if t.callMedia[labels.CallID] == nil {
 		t.callMedia[labels.CallID] = make(map[binaryEndpointKey]MediaLabels)
+		t.callRTP[labels.CallID] = &revisionRTP{}
 	}
 	_, owned := t.callMedia[labels.CallID][key]
 	t.callMedia[labels.CallID][key] = labels
+	t.callRTP[labels.CallID].expected |= labels.ExpectedLeg()
 	if !owned {
+		owners := t.mediaOwners[key]
+		if len(owners) == 1 {
+			t.callRTP[owners[0]].shared++
+		}
+		if len(owners) > 0 {
+			t.callRTP[labels.CallID].shared++
+		}
 		t.mediaOwners[key] = append(t.mediaOwners[key], labels.CallID)
 		t.callMediaOrder[labels.CallID] = append(t.callMediaOrder[labels.CallID], key)
 	}
@@ -272,16 +344,112 @@ func (t *Tracker) Unregister(callID string) (RTPDialogResult, []MediaEndpoint) {
 	defer t.mu.Unlock()
 
 	mediaCount := len(t.callMedia[callID])
-	rtpEndpointCount := len(t.callRTP[callID])
+	oneWay := t.oneWay(callID, mediaCount)
 	rtpObserved := t.dialogRTPObserved[callID]
+	var expected, observed MediaLeg
+	if rev := t.callRTP[callID]; rev != nil && rev.shared == 0 && !rev.ambiguousLegs {
+		expected = rev.expected
+		observed = rev.observed & expected
+	}
 	deleted := t.removeCallMedia(callID)
 	delete(t.dialogRTPObserved, callID)
 
 	return RTPDialogResult{
+		ExpectedLegs: expected, ObservedLegs: observed,
 		MediaExpected: mediaCount > 0,
 		RTPObserved:   rtpObserved,
-		OneWay:        mediaCount >= 2 && rtpEndpointCount == 1,
+		OneWay:        oneWay,
 	}, deleted
+}
+
+// oneWay falls back to endpoint counts when the media legs cannot be identified.
+// The caller holds t.mu and has not removed the current revision yet.
+func (t *Tracker) oneWay(callID string, mediaCount int) bool {
+	seen := t.callRTP[callID]
+	if seen == nil {
+		return false
+	}
+	legacy := mediaCount >= pairEndpointCount && len(seen.endpoints) == 1
+	if mediaCount != pairEndpointCount || seen.shared != 0 {
+		return legacy
+	}
+	if seen.evidence == 0 || seen.evidence&ambiguousRTP != 0 {
+		return legacy
+	}
+	return seen.evidence == reverseRTP
+}
+
+// A stream key may match both as source and destination, or change owners.
+// Never attribute its mixed quality samples to one side of the call.
+func (entry *streamEntry) recordLeg(matchedBy string, existing bool) {
+	rev := entry.revision
+	leg := entry.labels.ReceiveLeg
+	if leg == 0 {
+		return
+	}
+	if matchedBy == matchedBySrc {
+		leg ^= CallerToCallee | CalleeToCaller
+	}
+	if rev.shared != 0 || (existing && entry.leg != leg) {
+		rev.ambiguousLegs = true
+		entry.leg = 0
+		return
+	}
+	if !existing {
+		entry.leg = leg
+		rev.observed |= leg
+	}
+}
+
+// A destination match identifies the receiver, a source fallback the sender.
+// One SSRC can have both matches. Keep the dialog evidence beyond stream TTL.
+func (entry *streamEntry) recordDirection(matchedBy string) {
+	rev := entry.revision
+	switch {
+	case rev.shared != 0:
+		rev.evidence |= ambiguousRTP
+	case (entry.labels.Role == RoleSender) == (matchedBy == matchedBySrc):
+		rev.evidence |= expectedRTP
+	default:
+		rev.evidence |= reverseRTP
+	}
+}
+
+func (t *Tracker) markSharedOwners(ep, src binaryEndpointKey, matchedBy string) {
+	owners := t.mediaOwners[ep]
+	if len(owners) <= 1 {
+		return
+	}
+	// Keep the ambiguity even after the other owners leave.
+	for _, owner := range owners {
+		t.callRTP[owner].ambiguousLegs = true
+	}
+	if matchedBy == matchedByDst {
+		t.markSharedSource(src, ep)
+	}
+}
+
+// A changed SSRC or expired stream can hide the original owner. A unique
+// source identifies it without changing destination-first stream correlation.
+func (t *Tracker) markSharedSource(src, dst binaryEndpointKey) {
+	owners := t.mediaOwners[src]
+	var callID string
+	switch len(owners) {
+	case 0:
+		alias, ok := t.mediaAliases[src]
+		if !ok {
+			return
+		}
+		callID = alias.CallID
+	case 1:
+		callID = owners[0]
+	default:
+		return
+	}
+	labels := t.callMedia[callID][dst]
+	if labels.Role != RoleUnknown {
+		t.callRTP[callID].evidence |= ambiguousRTP
+	}
 }
 
 // Replace removes the current media revision of an active dialog and returns
@@ -322,6 +490,9 @@ func (t *Tracker) removeCallMedia(callID string) []MediaEndpoint {
 		}
 		owner := t.mediaOwners[k][len(t.mediaOwners[k])-1]
 		t.media[k] = t.callMedia[owner][k]
+		if len(t.mediaOwners[k]) == 1 {
+			t.callRTP[owner].shared--
+		}
 	}
 	delete(t.callMedia, callID)
 	delete(t.callMediaOrder, callID)
@@ -387,7 +558,7 @@ func (t *Tracker) learnSourceAlias(
 	callID string, matched, source binaryEndpointKey,
 ) *MediaEndpoint {
 	endpoints := t.callMediaOrder[callID]
-	if len(endpoints) != aliasEndpointCount || !t.canLearnSourceAlias(callID, matched) {
+	if len(endpoints) != pairEndpointCount || !t.canLearnSourceAlias(callID, matched) {
 		return nil
 	}
 
@@ -511,17 +682,40 @@ func (t *Tracker) observe(
 	entry, exists := t.streams[key]
 	if !exists {
 		entry = &streamEntry{
-			state:  newStreamState(h.SSRC, codec, clockRate, arrival),
-			labels: labels,
-			codec:  codec,
+			revision: t.callRTP[labels.CallID],
+			state:    newStreamState(h.SSRC, codec, clockRate, arrival),
+			labels:   labels,
+			codec:    codec,
 		}
 		t.streams[key] = entry
 		t.ssrcIndex[h.SSRC] = append(t.ssrcIndex[h.SSRC], key)
-		if t.callRTP[labels.CallID] == nil {
-			t.callRTP[labels.CallID] = make(map[binaryEndpointKey]struct{})
+		seen := entry.revision
+		if seen.endpoints == nil {
+			seen.endpoints = make(map[binaryEndpointKey]struct{})
 		}
-		t.callRTP[labels.CallID][ep] = struct{}{}
+		seen.endpoints[ep] = struct{}{}
 		t.dialogRTPObserved[labels.CallID] = true
+	}
+
+	if entry.revision.shared != 0 {
+		t.markSharedOwners(ep, src, matchedBy)
+	}
+	if entry.labels.CallID != labels.CallID {
+		entry.leg = 0
+		entry.revision.ambiguousLegs = true
+		t.callRTP[labels.CallID].ambiguousLegs = true
+		// Preserve both directions' ambiguity without crediting a foreign stream.
+		if entry.labels.Role != RoleUnknown {
+			entry.revision.evidence |= ambiguousRTP
+		}
+		if labels.Role != RoleUnknown {
+			t.callRTP[labels.CallID].evidence |= ambiguousRTP
+		}
+	} else {
+		entry.recordLeg(matchedBy, exists)
+		if labels.Role != RoleUnknown {
+			entry.recordDirection(matchedBy)
+		}
 	}
 
 	prevLost := entry.state.packetsLost
@@ -544,6 +738,7 @@ func (t *Tracker) observe(
 		lostDelta = entry.state.packetsLost - prevLost
 	}
 	return ObserveResult{
+		Leg:                entry.leg,
 		Counted:            counted,
 		Duplicate:          entry.state.packetsDuplicate > prevDup,
 		Reorder:            entry.state.packetsReorder > prevReorder,
@@ -575,6 +770,7 @@ func (t *Tracker) Snapshot() []StreamStats {
 		s.classifyLossRun()
 		out = append(out, StreamStats{
 			SSRC:             s.SSRC,
+			Leg:              e.leg,
 			Codec:            e.codec,
 			Carrier:          e.labels.Carrier,
 			UAType:           e.labels.UAType,
@@ -599,12 +795,13 @@ func (t *Tracker) Snapshot() []StreamStats {
 		if expected > 0 {
 			lossRate = float64(st.PacketsLost) / float64(expected)
 		}
-		r := ComputeRFactor(st.Codec, lossRate, st.JitterMs)
+		p := codecParams(st.Codec)
+		r := computeRFactorWithJB(p, lossRate, st.JitterMs, jbMsDefault)
 		st.RFactor = r
 		st.MOS = mosFromR(r)
-		st.MOSF1 = ComputeMOSF1(st.Codec, lossRate, st.JitterMs)
-		st.MOSF2 = ComputeMOSF2(st.Codec, lossRate, st.JitterMs)
-		st.MOSAdaptive = ComputeMOSAdaptive(st.Codec, lossRate, st.JitterMs)
+		st.MOSF1 = mosFromR(computeRFactorWithJB(p, lossRate, st.JitterMs, jbMsF1))
+		st.MOSF2 = mosFromR(computeRFactorWithJB(p, lossRate, st.JitterMs, jbMsF2))
+		st.MOSAdaptive = mosFromR(computeRFactorWithJB(p, lossRate, st.JitterMs, jbMsAdapt))
 	}
 	return out
 }

@@ -42,17 +42,17 @@ func setHandler(l zapcore.Level) error {
 	return nil
 }
 
-// Verbosity configures the global zap logger to the named level
-// ("error", "info", "debug", "warn").
+// Verbosity sets the global logger to debug, info, warn (or warning), or error.
+// It ignores case and surrounding whitespace. Unknown levels default to info.
 func Verbosity(l string) error {
-	switch strings.ToLower(l) {
+	switch strings.ToLower(strings.TrimSpace(l)) {
 	case "error":
 		return setHandler(zap.ErrorLevel)
-	case "info":
-		return setHandler(zap.InfoLevel)
+	case "warn", "warning":
+		return setHandler(zap.WarnLevel)
 	case "debug":
 		return setHandler(zap.DebugLevel)
 	default:
-		return setHandler(zap.DebugLevel)
+		return setHandler(zap.InfoLevel)
 	}
 }

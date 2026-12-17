@@ -97,7 +97,6 @@ const (
 	sipPartsCount                = 3
 	minSIPParts                  = 2
 	minResponseStatusLen         = 3
-	tagPrefixLen                 = 5
 	nanosPerMs           float64 = 1e6
 	htonsShift                   = 8
 	htonsMask            uint16  = 0xFF00
@@ -160,6 +159,7 @@ type (
 		timestamp time.Time
 	}
 	inviteTransaction struct {
+		initial   bool // Observed the request without a To-tag.
 		reinvite  bool
 		final     bool
 		timestamp time.Time
@@ -188,6 +188,7 @@ type (
 		callID   string
 	}
 	rtpMetricLabels struct {
+		leg           mediatracker.MediaLeg
 		carrier       string
 		uaType        string
 		codec         string
@@ -1335,14 +1336,14 @@ func (e *exporter) handleRTP(
 
 func (e *exporter) rtpMetricHandle(res mediatracker.ObserveResult) service.RTPMetricser {
 	labels := rtpMetricLabels{
-		carrier: res.Carrier, uaType: res.UAType, codec: res.Codec,
+		leg: res.Leg, carrier: res.Carrier, uaType: res.UAType, codec: res.Codec,
 		sourceCountry: res.SourceCountry, direction: res.Direction,
 	}
 	if handle, ok := e.rtpMetricHandles[labels]; ok {
 		return handle
 	}
 	handle := e.services.metricser.BindRTPMetrics(
-		labels.carrier, labels.uaType, labels.codec, labels.sourceCountry, labels.direction,
+		labels.carrier, labels.uaType, labels.codec, labels.sourceCountry, labels.direction, labels.leg.String(),
 	)
 	if e.rtpMetricHandles == nil {
 		e.rtpMetricHandles = make(map[rtpMetricLabels]service.RTPMetricser)
@@ -1408,7 +1409,7 @@ func (e *exporter) handleRTPIPv4(
 	}
 	if res.Lost > 0 {
 		e.services.metricser.UpdateRTPLoss(
-			res.Carrier, res.UAType, res.Codec, res.SourceCountry, res.Direction, res.Lost,
+			res.Carrier, res.UAType, res.Codec, res.SourceCountry, res.Direction, res.Leg.String(), res.Lost,
 		)
 	}
 	return "", nil
@@ -1425,8 +1426,11 @@ func (e *exporter) updateRTPMetrics() {
 	type aggKey struct{ carrier, uaType, codec, sourceCountry, direction string }
 	tmp := make(map[aggKey]int)
 	for _, s := range stats {
-		e.services.metricser.UpdateRTPJitter(s.Carrier, s.UAType, s.Codec, s.SourceCountry, s.Direction, s.JitterMs)
-		e.services.metricser.UpdateRTPMOS(s.Carrier, s.UAType, s.Codec, s.SourceCountry, s.Direction, s.MOS)
+		leg := s.Leg.String()
+		e.services.metricser.UpdateRTPJitter(
+			s.Carrier, s.UAType, s.Codec, s.SourceCountry, s.Direction, leg, s.JitterMs,
+		)
+		e.services.metricser.UpdateRTPMOS(s.Carrier, s.UAType, s.Codec, s.SourceCountry, s.Direction, leg, s.MOS)
 		e.services.metricser.UpdateRTPMOSVariants(
 			s.Carrier, s.UAType, s.Codec, s.SourceCountry, s.Direction,
 			s.MOSF1, s.MOSF2, s.MOSAdaptive,
@@ -1458,6 +1462,12 @@ func (e *exporter) handleRTPDialogResult(
 	r mediatracker.RTPDialogResult,
 	carrier, uaType, sourceCountry, direction string,
 ) {
+	for _, leg := range [...]mediatracker.MediaLeg{mediatracker.CallerToCallee, mediatracker.CalleeToCaller} {
+		if r.ExpectedLegs&leg != 0 {
+			observed := r.ObservedLegs&leg != 0
+			e.services.metricser.RTPLegOutcome(carrier, uaType, sourceCountry, direction, leg.String(), observed)
+		}
+	}
 	if r.MediaExpected && !r.RTPObserved {
 		e.services.metricser.MissingRTP(carrier, uaType, sourceCountry, direction)
 	}
@@ -1501,7 +1511,7 @@ func (e *exporter) handleRequest(carrier, uaType, sourceCountry, direction strin
 	case bytes.Equal(packet.Method, []byte("REGISTER")):
 		e.storeRegisterTime(string(packet.CallID), carrier, uaType, sourceCountry, packet.SourceIP)
 	case bytes.Equal(packet.Method, []byte("INVITE")):
-		e.observeInviteTransaction(string(packet.CallID), string(packet.CSeq.ID), isReinvite, string(packet.From.Tag))
+		e.observeInviteTransaction(packet, isReinvite)
 		if !isReinvite && !isRetransmission {
 			e.storeInviteTime(string(packet.CallID), carrier, uaType, sourceCountry, direction)
 			e.inviteBurstTracker.record(packet.SourceIP, carrier, sourceCountry, direction, e.services.metricser)
@@ -1700,6 +1710,15 @@ func (e *exporter) handle200OKResponse(
 	}
 }
 
+func (e *exporter) initialCallerTag(key inviteSDPKey) string {
+	e.inviteTransactionMu.Lock()
+	defer e.inviteTransactionMu.Unlock()
+	if e.inviteTransactions[key].initial {
+		return key.fromTag
+	}
+	return ""
+}
+
 func (e *exporter) handleInvite200OK(
 	carrier, uaType, sourceCountry, direction string,
 	packet dto.Packet, isReinvite bool,
@@ -1716,20 +1735,27 @@ func (e *exporter) handleInvite200OK(
 	expiresAt := time.Now().Add(time.Duration(expires) * time.Second)
 
 	callID := string(packet.CallID)
+	var callerTag string
 	if isReinvite {
 		zap.L().Debug("refresh sip dialog (re-INVITE)",
 			zap.String("session", dialogID),
 			zap.Int("expires_sec", expires))
-		if !e.services.dialoger.Refresh(dialogID, expiresAt) {
+		dialog, ok := e.services.dialoger.Refresh(dialogID, expiresAt)
+		if !ok {
 			return nil
 		}
+		callerTag = dialog.CallerTag
+		carrier, uaType, sourceCountry, direction = dialog.Carrier, dialog.UAType, dialog.SourceCountry, dialog.Direction
 	} else {
+		key := inviteSDPKey{callID: callID, cseqID: string(packet.CSeq.ID), fromTag: string(packet.From.Tag)}
+		callerTag = e.initialCallerTag(key)
 		zap.L().Debug("create sip dialog",
 			zap.String("session", dialogID),
 			zap.Int("expires_sec", expires))
 		destinationCountry := e.resolveDestinationCountry(packet.To.User)
 		e.services.dialoger.Create(service.DialogParams{
 			DialogID:           dialogID,
+			CallerTag:          callerTag,
 			ExpiresAt:          expiresAt,
 			CreatedAt:          time.Now(),
 			Carrier:            carrier,
@@ -1741,53 +1767,82 @@ func (e *exporter) handleInvite200OK(
 		})
 	}
 
-	// Register RTP media endpoints for correlation: the caller side from the
-	// cached INVITE SDP offer, the callee side from this 200 OK SDP answer.
+	// A re-INVITE may originate from either side of the initial dialog.
 	labels := mediatracker.MediaLabels{
 		Carrier: carrier, UAType: uaType, SourceCountry: sourceCountry, CallID: callID, Direction: direction,
 	}
 	offerSDP, hasOfferSDP := e.takeInviteSDP(callID, string(packet.CSeq.ID), string(packet.From.Tag))
-	hasAnswerSDP := isSDPContentType(packet.ContentType)
 	if isReinvite && !hasOfferSDP {
 		return nil
 	}
+	var answerSDP []byte
+	if isSDPContentType(packet.ContentType) {
+		answerSDP = packet.Body
+	}
+	offer, answer, mode := sdp.Negotiate(offerSDP, answerSDP)
+	offerLabels, answerLabels := mediaPairLabels(labels, mode, callerTag, packet.From.Tag, packet.To.Tag)
+	for _, side := range [...]mediatracker.MediaLabels{offerLabels, answerLabels} {
+		if leg := side.ExpectedLeg(); leg != 0 {
+			e.services.metricser.InitRTPLegOutcomes(carrier, uaType, sourceCountry, direction, leg.String())
+		}
+	}
+
 	e.mediaLifecycleMu.Lock()
 	defer e.mediaLifecycleMu.Unlock()
-	if isReinvite && hasOfferSDP {
-		e.replaceMediaRevision(callID, func() {
-			// Registration is ownership-idempotent; the main flow repeats it to
-			// collect FAS metadata without changing the primary INVITE path.
-			e.registerMediaEndpoints(offerSDP, labels)
-			if hasAnswerSDP {
-				e.registerMediaEndpoints(packet.Body, labels)
-			}
-		})
-	}
-	var offerEndpoints []fasEndpoint
-	mediaEndpoints := 0
-	if hasOfferSDP {
-		eps, _ := e.registerMediaEndpoints(offerSDP, labels)
-		mediaEndpoints += len(eps)
-		offerEndpoints = appendFASOfferEndpoints(offerEndpoints, eps)
-	}
-	answerSRTP := false
-	if hasAnswerSDP {
-		eps, srtp := e.registerMediaEndpoints(packet.Body, labels)
-		mediaEndpoints += len(eps)
+	var gate fasGate
+	var answerSRTP bool
+	register := func() {
+		endpoints, _ := e.registerMediaEndpoints(offer, offerLabels)
+		answers, srtp := e.registerMediaEndpoints(answer, answerLabels)
 		answerSRTP = srtp
-	}
-	if !isReinvite && mediaEndpoints > 0 {
-		e.fasTracker.store(callID, fasEntry{
-			carrier: carrier, uaType: uaType, sourceCountry: sourceCountry, direction: direction,
-		}, offerEndpoints, answerSRTP)
+		if len(endpoints) == 0 && hasOfferSDP {
+			endpoints, gate.answerOnly = answers, true
+		}
+		gate.endpoints = fasEndpoints(endpoints)
 	}
 	if isReinvite {
-		e.fasTracker.updateOffer(callID, offerEndpoints, answerSRTP)
+		e.replaceMediaRevision(callID, register)
+		if mode == sdp.Inactive {
+			e.fasTracker.clear(callID)
+		} else {
+			e.fasTracker.updateOffer(callID, gate, answerSRTP)
+		}
+		return nil
+	}
+	register()
+	if len(offer)+len(answer) > 0 {
+		e.fasTracker.store(callID, fasEntry{
+			carrier: carrier, uaType: uaType, sourceCountry: sourceCountry, direction: direction,
+		}, gate, answerSRTP)
 	}
 	return nil
 }
 
-func appendFASOfferEndpoints(dst []fasEndpoint, endpoints []mediatracker.MediaEndpoint) []fasEndpoint {
+func mediaPairLabels(
+	labels mediatracker.MediaLabels, mode sdp.Direction, callerTag string, fromTag, toTag []byte,
+) (mediatracker.MediaLabels, mediatracker.MediaLabels) {
+	offerLabels, answerLabels := labels, labels
+	if mode != sdp.Unknown && mode != sdp.Inactive && !bytes.Equal(fromTag, toTag) {
+		switch callerTag {
+		case string(fromTag):
+			offerLabels.ReceiveLeg, answerLabels.ReceiveLeg = mediatracker.CalleeToCaller, mediatracker.CallerToCallee
+		case string(toTag):
+			offerLabels.ReceiveLeg, answerLabels.ReceiveLeg = mediatracker.CallerToCallee, mediatracker.CalleeToCaller
+		}
+	}
+	switch mode {
+	case sdp.SendOnly:
+		offerLabels.Role, answerLabels.Role = mediatracker.RoleSender, mediatracker.RoleReceiver
+	case sdp.RecvOnly:
+		offerLabels.Role, answerLabels.Role = mediatracker.RoleReceiver, mediatracker.RoleSender
+	case sdp.SendRecv, sdp.Inactive, sdp.Unknown:
+		// No unidirectional role to assign.
+	}
+	return offerLabels, answerLabels
+}
+
+func fasEndpoints(endpoints []mediatracker.MediaEndpoint) []fasEndpoint {
+	var dst []fasEndpoint
 	for _, ep := range endpoints {
 		if key, ok := ipPortToKey(ep.IP, ep.Port); ok {
 			dst = append(dst, fasEndpoint{ip: key.IP, port: key.Port})
@@ -1806,14 +1861,16 @@ func (e *exporter) handleBye200OK(packet dto.Packet, _ string) error {
 
 	zap.L().Debug("delete sip dialog", zap.String("delete session", dialogID))
 	result := e.services.dialoger.Delete(dialogID)
-	e.closeInviteTransactions(string(packet.CallID))
-	e.fasTracker.finalizeOnBye(string(packet.CallID), e.services.metricser)
-
 	if delayMs, byeCarrier, byeUAType, byeSC, ok := e.measureByeTime(string(packet.CallID)); ok {
 		e.services.metricser.UpdatePBD(byeCarrier, byeUAType, byeSC, result.Direction, delayMs)
 	}
 
-	rtpResult, _ := e.unregisterMedia(string(packet.CallID), true)
+	if result.CallID == "" {
+		return nil
+	}
+	e.closeInviteTransactions(result.CallID)
+	e.fasTracker.finalizeOnBye(result.CallID, e.services.metricser)
+	rtpResult, _ := e.unregisterMedia(result.CallID, true)
 	e.handleRTPDialogResult(rtpResult, result.Carrier, result.UAType, result.SourceCountry, result.Direction)
 	if result.Duration > 0 {
 		e.services.metricser.UpdateSPD(
@@ -1900,25 +1957,21 @@ func extractTag(value []byte) []byte {
 		}
 	}
 
-	tagIdx := bytes.Index(bytes.ToLower(value[searchStart:]), []byte(";tag="))
-	if tagIdx == -1 {
-		return nil
+	_, params, _ := bytes.Cut(value[searchStart:], []byte(";"))
+	for param := range bytes.SplitSeq(params, []byte(";")) {
+		name, tag, ok := bytes.Cut(param, []byte("="))
+		if !ok || !bytes.EqualFold(bytes.TrimSpace(name), []byte("tag")) {
+			continue
+		}
+		for len(tag) > 0 && (tag[0] == ' ' || tag[0] == '\t') {
+			tag = tag[1:]
+		}
+		if end := bytes.IndexAny(tag, " \t\r\n>"); end >= 0 {
+			return tag[:end]
+		}
+		return tag
 	}
-	tagIdx += searchStart
-
-	start := tagIdx + tagPrefixLen
-	end := start
-
-	for end < len(value) &&
-		value[end] != ';' &&
-		value[end] != '\r' &&
-		value[end] != '\n' &&
-		value[end] != ' ' &&
-		value[end] != '>' {
-		end++
-	}
-
-	return value[start:end]
+	return nil
 }
 
 func normalizeDialogID(callID, fromTag, toTag []byte) (string, error) {
@@ -2196,17 +2249,19 @@ func (e *exporter) storeInviteSDP(callID, cseqID string, body []byte, fromTags .
 	}
 }
 
-func (e *exporter) observeInviteTransaction(callID, cseqID string, reinvite bool, fromTags ...string) {
+func (e *exporter) observeInviteTransaction(packet dto.Packet, reinvite bool) {
 	e.inviteTransactionMu.Lock()
 	defer e.inviteTransactionMu.Unlock()
 	if e.inviteTransactions == nil {
 		e.inviteTransactions = make(map[inviteSDPKey]inviteTransaction)
 	}
-	key := inviteSDPKey{callID: callID, cseqID: cseqID, fromTag: inviteFromTag(fromTags)}
+	key := inviteSDPKey{callID: string(packet.CallID), cseqID: string(packet.CSeq.ID), fromTag: string(packet.From.Tag)}
 	if transaction, ok := e.inviteTransactions[key]; ok && transaction.final {
 		return
 	}
-	e.inviteTransactions[key] = inviteTransaction{reinvite: reinvite, timestamp: time.Now()}
+	e.inviteTransactions[key] = inviteTransaction{
+		initial: len(packet.To.Tag) == 0, reinvite: reinvite, timestamp: time.Now(),
+	}
 }
 
 func (e *exporter) classifyInviteResponse(packet dto.Packet) (bool, bool, bool) {
@@ -2296,19 +2351,19 @@ func (e *exporter) cleanupInviteSDP() {
 	cleanupExpired(&e.inviteSDPMutex, e.inviteSDP, defaultInviteTTL)
 }
 
-// registerMediaEndpoints parses an SDP body and registers each audio media
+// registerMediaEndpoints registers each active SDP audio media
 // endpoint in the media tracker under the given dialog labels. Returns the
 // endpoints and whether any carry SRTP (0 endpoints for held/inactive/IPv6 SDP).
 // When an a=rtcp attribute (RFC 3605) declares a separate RTCP port, that
 // endpoint is also registered in the BPF rtp_endpoints map so non-mux RTCP is
 // captured.
 func (e *exporter) registerMediaEndpoints(
-	body []byte,
+	media []sdp.Media,
 	labels mediatracker.MediaLabels,
 ) ([]mediatracker.MediaEndpoint, bool) {
 	var endpoints []mediatracker.MediaEndpoint
 	srtp := false
-	for _, m := range sdp.Parse(body) {
+	for _, m := range media {
 		ml := labels
 		ml.SDPCodecs = m.Codecs
 		ml.ClockRates = m.ClockRates

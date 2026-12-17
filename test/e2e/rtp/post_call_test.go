@@ -71,11 +71,9 @@ func TestRTPMetricsAfterCallCompletion(t *testing.T) {
 		"rtp_mos histogram must retain samples after call ends")
 
 	// --- Assert: no spurious loss on clean G.711a ---
-	// The lost counter is created lazily on the first detected gap; clean
-	// traffic must not create the series.
-	require.False(t,
-		metricWithLabelsExists(t, endpoint, "sip_exporter_rtp_packets_lost_total", rtpLabels...),
-		"no spurious RTP loss should be detected on clean G.711a")
+	const lost = "sip_exporter_rtp_packets_lost_total"
+	require.True(t, metricWithLabelsExists(t, endpoint, lost, rtpLabels...))
+	require.Zero(t, getMetricByLabel(t, endpoint, lost, rtpLabels...))
 
 	// --- Assert: dialogs cleaned up ---
 	require.True(t,

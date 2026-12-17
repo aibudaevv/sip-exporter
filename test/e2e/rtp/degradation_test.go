@@ -130,7 +130,7 @@ func avgHistogramValue(t *testing.T, endpoint, name string) float64 {
 // Expected:
 //   - jitter ≈ 7ms (E[|ΔD|]=2·10/3≈6.7ms; clean G.711 ≈ 0ms)
 //   - loss ≈ 50% (sequence gaps detected)
-//   - MOS ≈ 2.7 (effLoss=0.50, well below the 3.0 threshold; clean G.711 ≈ 4.4)
+//   - MOS ≈ 1.10 (effLoss=0.50, well below the 3.0 threshold; clean G.711 ≈ 4.4)
 //
 // The delay variation is kept ≤20ms (G.711 inter-packet interval) to avoid
 // packet reordering, which would conflate jitter and loss measurements in

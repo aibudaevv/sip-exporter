@@ -125,7 +125,7 @@ type mockMetricser struct {
 	rtpPDVCalls                    int
 	rtpPDVValue                    float64
 	rtpBindCalls                   int
-	rtpBindLabels                  [][5]string
+	rtpBindLabels                  [][6]string
 	rtpLossCalls                   int
 	rtpLossValue                   uint64
 	rtpDuplicateCalls              int
@@ -320,16 +320,16 @@ func (m *mockMetricser) UpdateVQReport(carrier string, uaType string, _, _ strin
 }
 
 func (m *mockMetricser) BindRTPMetrics(
-	carrier, uaType, codec, sourceCountry, direction string,
+	carrier, uaType, codec, sourceCountry, direction, leg string,
 ) service.RTPMetricser {
 	m.rtpBindCalls++
-	m.rtpBindLabels = append(m.rtpBindLabels, [5]string{carrier, uaType, codec, sourceCountry, direction})
+	m.rtpBindLabels = append(m.rtpBindLabels, [6]string{carrier, uaType, codec, sourceCountry, direction, leg})
 	return &mockRTPMetricser{metricser: m}
 }
-func (m *mockMetricser) UpdateRTPPackets(_, _, _, _, _ string) {
+func (m *mockMetricser) UpdateRTPPackets(_, _, _, _, _, _ string) {
 	m.rtpPacketsCalls++
 }
-func (m *mockMetricser) UpdateRTPLoss(_, _, _, _, _ string, lost uint64) {
+func (m *mockMetricser) UpdateRTPLoss(_, _, _, _, _, _ string, lost uint64) {
 	m.rtpLossCalls++
 	m.rtpLossValue = lost
 }
@@ -339,12 +339,12 @@ func (m *mockMetricser) UpdateRTPDuplicates(_, _, _, _, _ string) {
 func (m *mockMetricser) UpdateRTPOutOfOrder(_, _, _, _, _ string) {
 	m.rtpOutOfOrderCalls++
 }
-func (m *mockMetricser) UpdateRTPJitter(string, string, string, string, string, float64) {}
+func (m *mockMetricser) UpdateRTPJitter(string, string, string, string, string, string, float64) {}
 func (m *mockMetricser) UpdateRTPPDV(_, _, _, _, _ string, pdvMs float64) {
 	m.rtpPDVCalls++
 	m.rtpPDVValue = pdvMs
 }
-func (m *mockMetricser) UpdateRTPMOS(string, string, string, string, string, float64) {}
+func (m *mockMetricser) UpdateRTPMOS(string, string, string, string, string, string, float64) {}
 func (m *mockMetricser) UpdateRTPMOSVariants(string, string, string, string, string, float64, float64, float64) {
 }
 func (m *mockMetricser) UpdateRTPRFactor(string, string, string, string, string, float64) {}
@@ -362,8 +362,10 @@ func (m *mockMetricser) RTPAliasReleased(carrier, direction string) {
 	m.rtpAliasCarrier = carrier
 	m.rtpAliasDirection = direction
 }
-func (m *mockMetricser) OneWayCall(string, string, string, string) { m.oneWayCalls++ }
-func (m *mockMetricser) MissingRTP(string, string, string, string) { m.missingRTPCalls++ }
+func (m *mockMetricser) InitRTPLegOutcomes(string, string, string, string, string)  {}
+func (m *mockMetricser) RTPLegOutcome(string, string, string, string, string, bool) {}
+func (m *mockMetricser) OneWayCall(string, string, string, string)                  { m.oneWayCalls++ }
+func (m *mockMetricser) MissingRTP(string, string, string, string)                  { m.missingRTPCalls++ }
 
 func (m *mockMetricser) UpdateRTCPJitter(_, _, _, _, _ string, jitterMs float64) {
 	m.rtcpJitterCalls++
@@ -395,6 +397,7 @@ func (m *mockMetricser) RTPKernelTimestampMissing() {
 }
 
 type dialogCreateArgs struct {
+	params             service.DialogParams
 	expiresAt          time.Time
 	createdAt          time.Time
 	carrier            string
@@ -413,6 +416,7 @@ func (m *mockDialoger) Create(p service.DialogParams) {
 		m.created = make(map[string]dialogCreateArgs)
 	}
 	m.created[p.DialogID] = dialogCreateArgs{
+		params:             p,
 		expiresAt:          p.ExpiresAt,
 		createdAt:          p.CreatedAt,
 		carrier:            p.Carrier,
@@ -427,6 +431,7 @@ func (m *mockDialoger) Delete(dialogID string) service.CleanupResult {
 		if args, ok := m.created[dialogID]; ok {
 			delete(m.created, dialogID)
 			return service.CleanupResult{
+				CallID:   args.params.CallID,
 				Duration: 100 * time.Millisecond,
 				Carrier:  args.carrier, DestinationCountry: args.destinationCountry,
 			}
@@ -440,13 +445,13 @@ func (m *mockDialoger) HasActiveDialog(dialogID string) bool {
 	return ok
 }
 
-func (m *mockDialoger) Refresh(dialogID string, expiresAt time.Time) bool {
+func (m *mockDialoger) Refresh(dialogID string, expiresAt time.Time) (service.DialogParams, bool) {
 	if args, ok := m.created[dialogID]; ok {
 		args.expiresAt = expiresAt
 		m.created[dialogID] = args
-		return true
+		return args.params, true
 	}
-	return false
+	return service.DialogParams{}, false
 }
 
 func (m *mockDialoger) Size() int {
@@ -478,7 +483,7 @@ func createActiveTestDialog(t *testing.T, dialoger service.Dialoger) {
 	const callID = "call-1"
 	dialogID, err := normalizeDialogID([]byte(callID), []byte("from-tag"), []byte("to-tag"))
 	require.NoError(t, err)
-	dialoger.Create(service.DialogParams{DialogID: dialogID})
+	dialoger.Create(service.DialogParams{DialogID: dialogID, CallID: callID})
 }
 
 // ==================== normalizeDialogID tests ====================
@@ -703,12 +708,12 @@ func TestClosedInviteTransactionRejectsRetransmittedRequest(t *testing.T) {
 		ResponseStatus: []byte("200"),
 	}
 
-	e.observeInviteTransaction("call-1", "1", false, "from-tag")
+	e.observeInviteTransaction(response, false)
 	_, _, process := e.classifyInviteResponse(response)
 	require.True(t, process)
 	e.closeInviteTransactions("call-1")
 
-	e.observeInviteTransaction("call-1", "1", false, "from-tag")
+	e.observeInviteTransaction(response, false)
 	isInvite, isReinvite, process := e.classifyInviteResponse(response)
 	require.False(t, isInvite)
 	require.False(t, isReinvite)
@@ -750,11 +755,11 @@ func TestClosedInviteTransactionGenerations(t *testing.T) {
 	}{
 		{name: "new from tag", setup: func(e *exporter) {
 			e.closeInviteTransactions("call-1")
-			e.observeInviteTransaction("call-1", "1", false, "new")
+			e.observeInviteTransaction(newResponse("1", "new"), false)
 		}, packet: newResponse("1", "new"), want: true},
 		{name: "new cseq", setup: func(e *exporter) {
 			e.closeInviteTransactions("call-1")
-			e.observeInviteTransaction("call-1", "2", false, "old")
+			e.observeInviteTransaction(newResponse("2", "old"), false)
 		}, packet: newResponse("2", "old"), want: true},
 		{
 			name:   "unknown closed transaction",
@@ -1467,6 +1472,10 @@ func TestSIPPacketParseCaseInsensitiveTag(t *testing.T) {
 		{name: "uppercase TAG", tag: ";TAG=abc"},
 		{name: "mixed-case Tag", tag: ";Tag=abc"},
 		{name: "mixed-case tAg", tag: ";tAg=abc"},
+		{name: "space after semicolon", tag: "; tag=abc"},
+		{name: "space before equals", tag: ";tag =abc"},
+		{name: "space after equals", tag: ";tag= abc"},
+		{name: "tabs and other params", tag: ";other=x;\tTag\t=\tabc\t;more=y"},
 	}
 
 	for _, tt := range tests {
@@ -2360,7 +2369,7 @@ func TestFasTrackerSignalsAfterThreshold(t *testing.T) {
 	tracker.store(
 		"call-1",
 		fasEntry{carrier: "carrier-a", uaType: "yealink", sourceCountry: "US", direction: "inbound"},
-		nil,
+		fasGate{},
 		false,
 	)
 	require.Zero(t, mm.fasCalls, "immediately after 200 OK, FAS must not fire")
@@ -2381,7 +2390,7 @@ func TestFasTrackerNoSignalBeforeThreshold(t *testing.T) {
 	tracker.store(
 		"call-1",
 		fasEntry{carrier: "carrier-a", uaType: "yealink", sourceCountry: "US", direction: "inbound"},
-		nil,
+		fasGate{},
 		false,
 	)
 	tracker.sweep(mm)
@@ -2396,7 +2405,7 @@ func TestFasTrackerClearPreventsSignal(t *testing.T) {
 	tracker.store(
 		"call-1",
 		fasEntry{carrier: "carrier-a", uaType: "yealink", sourceCountry: "US", direction: "inbound"},
-		nil,
+		fasGate{},
 		false,
 	)
 	tracker.clear("call-1")
@@ -2413,7 +2422,7 @@ func TestFasTrackerPreservesLabelsOnFire(t *testing.T) {
 	tracker.store(
 		"call-1",
 		fasEntry{carrier: "carrier-b", uaType: "grandstream", sourceCountry: "DE", direction: "outbound"},
-		nil,
+		fasGate{},
 		false,
 	)
 	time.Sleep(70 * time.Millisecond)
@@ -2435,7 +2444,7 @@ func TestFasTrackerNilTrackerSafe(t *testing.T) {
 	tracker.store(
 		"call-1",
 		fasEntry{carrier: "carrier", uaType: "ua", sourceCountry: "US", direction: "inbound"},
-		nil,
+		fasGate{},
 		false,
 	)
 	tracker.clear("call-1")
@@ -3016,8 +3025,8 @@ func TestFASSweepDoesNotHoldLockDuringReport(t *testing.T) {
 	t0 := time.Unix(1_700_000_000, 0)
 	ft.SetNow(func() time.Time { return t0 })
 
-	ft.store("expired-1", fasEntry{}, nil, false)
-	ft.store("expired-2", fasEntry{}, nil, false)
+	ft.store("expired-1", fasEntry{}, fasGate{}, false)
+	ft.store("expired-2", fasEntry{}, fasGate{}, false)
 
 	ft.SetNow(func() time.Time { return t0.Add(2 * time.Hour) })
 
@@ -3056,7 +3065,7 @@ func TestFASFinalizeOnByeDoesNotHoldLockDuringReport(t *testing.T) {
 	t0 := time.Unix(1_700_000_000, 0)
 	ft.SetNow(func() time.Time { return t0 })
 
-	ft.store("call-bye", fasEntry{}, nil, false)
+	ft.store("call-bye", fasEntry{}, fasGate{}, false)
 
 	// Advance past byeFloor so finalizeOnBye will report.
 	ft.SetNow(func() time.Time { return t0.Add(2 * time.Hour) })
@@ -3119,7 +3128,7 @@ func TestFASSweepLatency10kEntries(t *testing.T) {
 	ft.SetNow(func() time.Time { return t0 })
 
 	for i := range 10_000 {
-		ft.store(fmt.Sprintf("call-%d", i), fasEntry{}, nil, false)
+		ft.store(fmt.Sprintf("call-%d", i), fasEntry{}, fasGate{}, false)
 	}
 	ft.SetNow(func() time.Time { return t0.Add(2 * time.Hour) })
 
@@ -3138,7 +3147,7 @@ func BenchmarkHandleRTP_FASHotPath(b *testing.B) {
 	e.pktTimestamp = time.Unix(1_700_000_000, 0)
 
 	for i := range 1000 {
-		e.fasTracker.store(fmt.Sprintf("filler-%d", i), fasEntry{}, nil, false)
+		e.fasTracker.store(fmt.Sprintf("filler-%d", i), fasEntry{}, fasGate{}, false)
 	}
 	e.storeInviteSDP("bench", "", []byte(fasSdpOffer), "from-tag")
 	require.NoError(b,
@@ -5179,16 +5188,19 @@ func (m *carrierTrackingMetricser) UpdateVQReport(carrier, uaType, _, _ string, 
 	m.vqReports = append(m.vqReports, carrierCall{carrier: carrier, uaType: uaType})
 }
 
-func (m *carrierTrackingMetricser) BindRTPMetrics(string, string, string, string, string) service.RTPMetricser {
+func (m *carrierTrackingMetricser) BindRTPMetrics(string, string, string, string, string, string) service.RTPMetricser {
 	return nil
 }
-func (m *carrierTrackingMetricser) UpdateRTPPackets(string, string, string, string, string)         {}
-func (m *carrierTrackingMetricser) UpdateRTPLoss(string, string, string, string, string, uint64)    {}
-func (m *carrierTrackingMetricser) UpdateRTPDuplicates(string, string, string, string, string)      {}
-func (m *carrierTrackingMetricser) UpdateRTPOutOfOrder(string, string, string, string, string)      {}
-func (m *carrierTrackingMetricser) UpdateRTPJitter(string, string, string, string, string, float64) {}
-func (m *carrierTrackingMetricser) UpdateRTPPDV(string, string, string, string, string, float64)    {}
-func (m *carrierTrackingMetricser) UpdateRTPMOS(string, string, string, string, string, float64)    {}
+func (m *carrierTrackingMetricser) UpdateRTPPackets(string, string, string, string, string, string) {}
+func (m *carrierTrackingMetricser) UpdateRTPLoss(string, string, string, string, string, string, uint64) {
+}
+func (m *carrierTrackingMetricser) UpdateRTPDuplicates(string, string, string, string, string) {}
+func (m *carrierTrackingMetricser) UpdateRTPOutOfOrder(string, string, string, string, string) {}
+func (m *carrierTrackingMetricser) UpdateRTPJitter(string, string, string, string, string, string, float64) {
+}
+func (m *carrierTrackingMetricser) UpdateRTPPDV(string, string, string, string, string, float64) {}
+func (m *carrierTrackingMetricser) UpdateRTPMOS(string, string, string, string, string, string, float64) {
+}
 func (m *carrierTrackingMetricser) UpdateRTPMOSVariants(
 	string, string, string, string, string, float64, float64, float64,
 ) {
@@ -5197,11 +5209,13 @@ func (m *carrierTrackingMetricser) UpdateRTPRFactor(string, string, string, stri
 }
 func (m *carrierTrackingMetricser) UpdateRTPLossDistribution(string, string, string, string, string, float64, float64) {
 }
-func (m *carrierTrackingMetricser) UpdateRTPActiveStreams(_ []service.LabeledCount) {}
-func (m *carrierTrackingMetricser) RTPAliasLearned(string, string, string)          {}
-func (m *carrierTrackingMetricser) RTPAliasReleased(string, string)                 {}
-func (m *carrierTrackingMetricser) OneWayCall(string, string, string, string)       {}
-func (m *carrierTrackingMetricser) MissingRTP(string, string, string, string)       {}
+func (m *carrierTrackingMetricser) UpdateRTPActiveStreams(_ []service.LabeledCount)            {}
+func (m *carrierTrackingMetricser) RTPAliasLearned(string, string, string)                     {}
+func (m *carrierTrackingMetricser) RTPAliasReleased(string, string)                            {}
+func (m *carrierTrackingMetricser) InitRTPLegOutcomes(string, string, string, string, string)  {}
+func (m *carrierTrackingMetricser) RTPLegOutcome(string, string, string, string, string, bool) {}
+func (m *carrierTrackingMetricser) OneWayCall(string, string, string, string)                  {}
+func (m *carrierTrackingMetricser) MissingRTP(string, string, string, string)                  {}
 
 func (m *carrierTrackingMetricser) UpdateRTCPJitter(string, string, string, string, string, float64) {
 }
@@ -6729,8 +6743,8 @@ func TestRegisterMediaEndpointsRetainsDuplicateSDPEndpointOnce(t *testing.T) {
 	body := []byte("v=0\r\nc=IN IP4 192.0.2.10\r\nm=audio 5004 RTP/AVP 8\r\na=rtpmap:8 PCMA/8000\r\n")
 	labels := mediatracker.MediaLabels{CallID: "call-1"}
 
-	e.registerMediaEndpoints(body, labels)
-	e.registerMediaEndpoints(body, labels)
+	e.registerMediaEndpoints(sdp.Parse(body), labels)
+	e.registerMediaEndpoints(sdp.Parse(body), labels)
 
 	require.Equal(t, uint(1), e.rtpEndpointRefs[rtpEndpointKey{IP: 0xC000020A, Port: 5004}])
 	require.Equal(t, uint(1), e.rtpEndpointRefs[rtpEndpointKey{IP: 0xC000020A, Port: 5005}])

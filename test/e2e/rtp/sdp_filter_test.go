@@ -119,7 +119,11 @@ func (d *reinviteDialog) exchangeInvite(cseq int, offerMedia, answerMedia string
 
 func (d *reinviteDialog) sendInvite(cseq int, offerMedia string) {
 	d.t.Helper()
-	offer := mediaSDP(offerMedia)
+	d.sendOffer(cseq, mediaSDP(offerMedia))
+}
+
+func (d *reinviteDialog) sendOffer(cseq int, offer string) {
+	d.t.Helper()
 	toTag := ""
 	if cseq > 1 {
 		toTag = ";tag=uas"
@@ -131,7 +135,11 @@ func (d *reinviteDialog) sendInvite(cseq int, offerMedia string) {
 
 func (d *reinviteDialog) sendInviteOK(cseq int, answerMedia string, sessionExpires int) {
 	d.t.Helper()
-	answer := mediaSDP(answerMedia)
+	d.sendAnswer(cseq, mediaSDP(answerMedia), sessionExpires)
+}
+
+func (d *reinviteDialog) sendAnswer(cseq int, answer string, sessionExpires int) {
+	d.t.Helper()
 	expiresHeader := ""
 	if sessionExpires > 0 {
 		expiresHeader = fmt.Sprintf("Session-Expires: %d\r\n", sessionExpires)
@@ -163,10 +171,8 @@ func waitForOptionsProcessing(t *testing.T, endpoint string, send func()) {
 		before = getMetricByLabel(t, endpoint, "sip_exporter_options_total", labelCarrier, labelUAType)
 	}
 	send()
-	require.Eventually(t, func() bool {
-		return metricLineExists(t, endpoint, "sip_exporter_options_total", labelCarrier, labelUAType) &&
-			getMetricByLabel(t, endpoint, "sip_exporter_options_total", labelCarrier, labelUAType) == before+1
-	}, 5*time.Second, 100*time.Millisecond, "OPTIONS marker must be processed")
+	waitForMetrics(t, endpoint, metricExpectation{"sip_exporter_options_total", before + 1,
+		[]string{labelCarrier, labelUAType}})
 }
 
 func waitForAnyOptionsProcessing(t *testing.T, endpoint string, send func()) {
@@ -176,10 +182,7 @@ func waitForAnyOptionsProcessing(t *testing.T, endpoint string, send func()) {
 		before = getMetricByLabel(t, endpoint, "sip_exporter_options_total")
 	}
 	send()
-	require.Eventually(t, func() bool {
-		return metricLineExists(t, endpoint, "sip_exporter_options_total") &&
-			getMetricByLabel(t, endpoint, "sip_exporter_options_total") == before+1
-	}, 5*time.Second, 100*time.Millisecond, "OPTIONS marker must be processed")
+	waitForMetrics(t, endpoint, metricExpectation{"sip_exporter_options_total", before + 1, nil})
 }
 
 func newOptionsMarker(t *testing.T, endpoint string, send func(int)) func() {

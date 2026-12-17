@@ -40,14 +40,14 @@ func BenchmarkRTPMetricsLegacy(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
-		m.UpdateRTPPackets("carrier-a", "yealink", "PCMA", "RU", "inbound")
+		m.UpdateRTPPackets("carrier-a", "yealink", "PCMA", "RU", "inbound", "caller_to_callee")
 		m.UpdateRTPPDV("carrier-a", "yealink", "PCMA", "RU", "inbound", 1.5)
 	}
 }
 
 func BenchmarkRTPMetricsBound(b *testing.B) {
 	m := NewTestMetricser()
-	rtpMetrics := m.BindRTPMetrics("carrier-a", "yealink", "PCMA", "RU", "inbound")
+	rtpMetrics := m.BindRTPMetrics("carrier-a", "yealink", "PCMA", "RU", "inbound", "caller_to_callee")
 
 	b.ReportAllocs()
 	b.ResetTimer()

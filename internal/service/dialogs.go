@@ -15,11 +15,13 @@ type (
 		destinationCountry string
 		direction          string
 		callID             string
+		callerTag          string
 	}
 
 	// DialogParams holds the parameters for creating a SIP dialog entry.
 	DialogParams struct {
 		DialogID           string
+		CallerTag          string
 		ExpiresAt          time.Time
 		CreatedAt          time.Time
 		Carrier            string
@@ -51,7 +53,7 @@ type (
 		Create(p DialogParams)
 		Delete(dialogID string) CleanupResult
 		HasActiveDialog(dialogID string) bool
-		Refresh(dialogID string, expiresAt time.Time) bool
+		Refresh(dialogID string, expiresAt time.Time) (DialogParams, bool)
 		Size() int
 		Counts() []LabeledCount
 		Cleanup() []CleanupResult
@@ -103,6 +105,7 @@ func (c *dialogs) Create(p DialogParams) {
 			destinationCountry: p.DestinationCountry,
 			direction:          p.Direction,
 			callID:             p.CallID,
+			callerTag:          p.CallerTag,
 		}
 	}
 }
@@ -114,16 +117,20 @@ func (c *dialogs) HasActiveDialog(dialogID string) bool {
 	return exists
 }
 
-func (c *dialogs) Refresh(dialogID string, expiresAt time.Time) bool {
+func (c *dialogs) Refresh(dialogID string, expiresAt time.Time) (DialogParams, bool) {
 	c.m.Lock()
 	defer c.m.Unlock()
 	entry, exists := c.storage[dialogID]
 	if !exists {
-		return false
+		return DialogParams{}, false
 	}
 	entry.expiresAt = expiresAt
 	c.storage[dialogID] = entry
-	return true
+	return DialogParams{
+		DialogID: dialogID, ExpiresAt: expiresAt, CreatedAt: entry.createdAt, CallID: entry.callID,
+		Carrier: entry.carrier, UAType: entry.uaType, Direction: entry.direction, CallerTag: entry.callerTag,
+		SourceCountry: entry.sourceCountry, DestinationCountry: entry.destinationCountry,
+	}, true
 }
 
 func (c *dialogs) Size() int {

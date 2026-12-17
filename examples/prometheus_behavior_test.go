@@ -38,6 +38,11 @@ func runDocumentedPromQL(t *testing.T, language string, fraudGuide bool) {
 		}
 	}
 	queries := documentQueries(t, "METRICS"+language+".md")
+	media := panelByID(t, readDashboard(t), 339)
+	queries["rtp-media-legs"] = strings.NewReplacer(
+		"$__rate_interval", "5m", "$instance", ".*", "$carrier", ".*", "$ua_type", ".*",
+		"$source_country", ".*", "$direction", ".*",
+	).Replace(media.Targets[0].Expr)
 	var suite yaml.Node
 	if err := yaml.Unmarshal(readExample(t, "prometheus-behavior.test.yml"), &suite); err != nil {
 		t.Fatal(err)

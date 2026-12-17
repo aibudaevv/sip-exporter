@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 type dashboard struct {
@@ -55,16 +57,22 @@ type (
 		Defaults fieldDefaults `json:"defaults"`
 	}
 	panelOptions struct {
-		Content string `json:"content"`
+		Content   string `json:"content"`
+		ColorMode string `json:"colorMode"`
 	}
 	fieldDefaults struct {
+		Color struct {
+			Mode string `json:"mode"`
+		} `json:"color"`
 		Thresholds thresholds `json:"thresholds"`
 		Unit       string     `json:"unit"`
 	}
 	thresholds struct {
+		Mode  string          `json:"mode"`
 		Steps []thresholdStep `json:"steps"`
 	}
 	thresholdStep struct {
+		Color string   `json:"color"`
 		Value *float64 `json:"value"`
 	}
 )
@@ -257,6 +265,22 @@ func TestGrafanaDashboardKPIContracts(t *testing.T) {
 	}
 }
 
+func TestGrafanaDashboardRTPMOSThresholds(t *testing.T) {
+	p := panelByID(t, readDashboard(t), 330)
+	require.Equal(t, "RTP MOS", p.Title)
+	require.Equal(t, "stat", p.Type)
+	require.Equal(t, "value", p.Options.ColorMode)
+	require.Equal(t, "thresholds", p.FieldConfig.Defaults.Color.Mode)
+	require.Equal(t, thresholds{
+		Mode: "absolute",
+		Steps: []thresholdStep{
+			{Color: "red"},
+			{Color: "yellow", Value: new(3.5)},
+			{Color: "green", Value: new(4.0)},
+		},
+	}, p.FieldConfig.Defaults.Thresholds)
+}
+
 func TestGrafanaDashboardPDDThresholds(t *testing.T) {
 	d := readDashboard(t)
 	for _, id := range []int{6, 60} {
@@ -349,7 +373,7 @@ func TestGrafanaDashboardOneWayAudioPanels(t *testing.T) {
 		"100 *", "rtp_oneway_calls_total", "sdc_total", "$__rate_interval")
 
 	for _, p := range []panel{ratePanel, ratioPanel} {
-		for _, part := range []string{"two registered media endpoints", "one direction"} {
+		for _, part := range []string{"two registered media endpoints", "one direction", "Agreed one-way SDP traffic is excluded"} {
 			if !strings.Contains(p.Description, part) {
 				t.Errorf("panel %q description lacks %q: %s", p.Title, part, p.Description)
 			}

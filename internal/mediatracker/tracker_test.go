@@ -1328,3 +1328,411 @@ func TestRecordRTCPPerLegIsolation(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, uint64(5), dB, "B delta must be 25-20, not influenced by A")
 }
+
+func TestTrackerNegotiatedRTP(t *testing.T) {
+	const a, b, other = "10.0.0.1", "10.0.0.2", "10.0.0.3"
+	tests := []struct {
+		name, src, dst            string
+		srcPort, dstPort          uint16
+		alias, shared, wantOneWay bool
+		leg                       MediaLeg
+	}{
+		{"destination receiver", a, b, 4000, 5000, false, false, false, CallerToCallee},
+		{"destination sender", b, a, 5000, 4000, false, false, true, CalleeToCaller},
+		{"source sender", a, other, 4000, 9000, false, false, false, CallerToCallee},
+		{"source receiver", b, other, 5000, 9000, false, false, true, CalleeToCaller},
+		{"alias sender", a, other, 4100, 9000, true, false, false, CallerToCallee},
+		{"alias reverse", other, a, 9000, 4100, true, false, true, CalleeToCaller},
+		{"shared receiver", a, b, 4000, 5000, false, true, true, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tr := NewTracker(time.Second)
+			if tt.shared {
+				tr.Register(b, 5000, sampleLabels("another"))
+			}
+			sender, receiver := sampleLabels("call"), sampleLabels("call")
+			sender.Role, receiver.Role = RoleSender, RoleReceiver
+			sender.ReceiveLeg, receiver.ReceiveLeg = CalleeToCaller, CallerToCallee
+			tr.Register(a, 4000, sender)
+			tr.Register(b, 5000, receiver)
+			if tt.alias {
+				_, ok := tr.LearnSourceAlias("call", b, 5000, a, 4100)
+				require.True(t, ok)
+			}
+			start := time.Unix(1000, 0)
+			packet, ok := tr.Observe(tt.src, tt.srcPort, tt.dst, tt.dstPort, newHeader(1, 160), start)
+			require.True(t, ok)
+			require.Equal(t, tt.leg, packet.Leg)
+			require.Equal(t, tt.leg, tr.Snapshot()[0].Leg)
+			tr.SetNow(func() time.Time { return start.Add(2 * time.Second) })
+			tr.Cleanup()
+			require.Empty(t, tr.Snapshot())
+			tr.Unregister("another")
+			got, _ := tr.Unregister("call")
+			want := RTPDialogResult{MediaExpected: true, RTPObserved: true, OneWay: tt.wantOneWay}
+			if !tt.shared {
+				want.ExpectedLegs = CallerToCallee
+				want.ObservedLegs = tt.leg & CallerToCallee
+			}
+			require.Equal(t, want, got)
+			got, deleted := tr.Unregister("call")
+			require.Equal(t, RTPDialogResult{}, got)
+			require.Empty(t, deleted)
+		})
+	}
+}
+
+func TestDirectionSourceAndDestinationSameStream(t *testing.T) {
+	tr := NewTracker(time.Second)
+	tr.Register("10.0.0.1", 4000, MediaLabels{CallID: "call", Role: RoleSender, ReceiveLeg: CalleeToCaller})
+	tr.Register("10.0.0.2", 5000, MediaLabels{CallID: "call", Role: RoleReceiver, ReceiveLeg: CallerToCallee})
+	_, ok := tr.Observe("10.0.0.2", 5000, "10.0.0.3", 6000, newHeader(1, 160), time.Unix(1, 0))
+	require.True(t, ok)
+	conflict, ok := tr.Observe("10.0.0.1", 4000, "10.0.0.2", 5000, newHeader(2, 320), time.Unix(2, 0))
+	require.True(t, ok)
+	require.Equal(t, 1, tr.StreamCount())
+	require.Equal(t, "unknown", conflict.Leg.String())
+	require.Equal(t, "unknown", tr.Snapshot()[0].Leg.String())
+	got, _ := tr.Unregister("call")
+	require.Equal(t, RTPDialogResult{MediaExpected: true, RTPObserved: true}, got)
+}
+
+func TestDirectionSharedOwners(t *testing.T) {
+	for _, tt := range []struct {
+		name, src, dst, first, last string
+	}{
+		{"destination first A", "10.0.0.3", "10.0.0.2", "A", "B"},
+		{"destination first B", "10.0.0.3", "10.0.0.2", "B", "A"},
+		{"source first A", "10.0.0.2", "10.0.0.3", "A", "B"},
+		{"source first B", "10.0.0.2", "10.0.0.3", "B", "A"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tr := NewTracker(time.Second)
+			for i, id := range []string{"A", "B"} {
+				tr.Register("10.0.0.1", uint16(5000+2*i), MediaLabels{CallID: id, ReceiveLeg: CalleeToCaller})
+				tr.Register("10.0.0.2", 6000, MediaLabels{CallID: id, ReceiveLeg: CallerToCallee})
+			}
+			packet, ok := tr.Observe(tt.src, 6000, tt.dst, 6000, newHeader(1, 160), time.Unix(1, 0))
+			require.True(t, ok)
+			require.Zero(t, packet.Leg)
+			for _, id := range []string{tt.first, tt.last} {
+				got, _ := tr.Unregister(id)
+				require.True(t, got.MediaExpected)
+				require.Zero(t, got.ExpectedLegs, id)
+				require.Zero(t, got.ObservedLegs, id)
+			}
+		})
+	}
+}
+
+func TestDirectionTemporarySharing(t *testing.T) {
+	const a, b = "10.0.0.1", "10.0.0.2"
+	tests := []struct {
+		name                string
+		ssrc                uint32 // zero skips RTP during the overlap
+		expire, keep, renew bool
+		wantOneWay          bool
+	}{
+		{"same SSRC", 1, false, false, false, true},
+		{"new SSRC", 2, false, false, false, true},
+		{"expired stream", 1, true, false, false, true},
+		{"no packet during overlap", 0, false, false, false, false},
+		{"shared at teardown", 0, false, true, false, true},
+		{"new revision", 1, false, false, true, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tr := NewTracker(time.Second)
+			register := func() {
+				tr.Register(a, 4000, MediaLabels{CallID: "call", Role: RoleSender, ReceiveLeg: CalleeToCaller})
+				tr.Register(b, 5000, MediaLabels{CallID: "call", Role: RoleReceiver, ReceiveLeg: CallerToCallee})
+			}
+			start := time.Unix(1000, 0)
+			observe := func(seq uint16, ssrc uint32) {
+				arrival := start.Add(time.Duration(seq) * time.Second)
+				res, ok := tr.Observe(a, 4000, b, 5000, newHeaderSSRC(seq, ssrc), arrival)
+				require.True(t, ok)
+				require.Equal(t, "call", res.CallID)
+			}
+			register()
+			observe(1, 1)
+			tr.Register(a, 4000, sampleLabels("another"))
+			if tt.expire {
+				tr.SetNow(func() time.Time { return start.Add(3 * time.Second) })
+				tr.Cleanup()
+				require.Empty(t, tr.Snapshot())
+			}
+			if tt.ssrc != 0 {
+				observe(3, tt.ssrc)
+			}
+			if !tt.keep {
+				tr.Unregister("another")
+			}
+			if tt.renew {
+				tr.Replace("call")
+				register()
+				observe(4, 1)
+			}
+			got, _ := tr.Unregister("call")
+			want := RTPDialogResult{MediaExpected: true, RTPObserved: true, OneWay: tt.wantOneWay}
+			if tt.renew || (tt.ssrc == 0 && !tt.keep) {
+				want.ExpectedLegs, want.ObservedLegs = CallerToCallee, CallerToCallee
+			}
+			require.Equal(t, want, got)
+		})
+	}
+}
+
+func TestDirectionSharingSourceFallback(t *testing.T) {
+	const a, b, other = "10.0.0.1", "10.0.0.2", "10.0.0.3"
+	for _, tt := range []struct {
+		name, shared string
+		port         uint16
+		wantOneWay   bool
+	}{
+		{"sender", b, 4000, true},
+		{"sender alias", b, 4100, true},
+		{"unrelated overlap", other, 4000, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tr := NewTracker(time.Second)
+			tr.Register(a, 4000, MediaLabels{CallID: "call", Role: RoleSender})
+			tr.Register(b, 5000, MediaLabels{CallID: "call", Role: RoleReceiver})
+			tr.Register(other, 5000, sampleLabels("other"))
+			if tt.port != 4000 {
+				_, ok := tr.LearnSourceAlias("call", b, 5000, a, tt.port)
+				require.True(t, ok)
+			}
+			for seq := uint16(1); seq <= 2; seq++ {
+				if seq == 2 {
+					tr.Register(tt.shared, 5000, sampleLabels("another"))
+				}
+				res, ok := tr.Observe(a, tt.port, other, 9000, newHeaderSSRC(seq, 1), time.Unix(int64(seq), 0))
+				require.True(t, ok)
+				require.Equal(t, "call", res.CallID)
+			}
+			tr.Unregister("another")
+			tr.SetNow(func() time.Time { return time.Unix(5, 0) })
+			tr.Cleanup()
+			require.Empty(t, tr.Snapshot())
+			got, _ := tr.Unregister("call")
+			require.Equal(t, RTPDialogResult{MediaExpected: true, RTPObserved: true, OneWay: tt.wantOneWay}, got)
+		})
+	}
+}
+
+func TestDirectionSharedDestinationCollision(t *testing.T) {
+	const a, b, x = "10.0.0.1", "10.0.0.2", "10.0.0.3"
+	for _, tt := range []struct {
+		name       string
+		ssrc       uint32
+		expire     bool
+		wantOneWay bool
+	}{
+		{"same SSRC", 1, false, true},
+		{"different SSRC", 2, false, true},
+		{"expired stream", 1, true, true},
+		{"no packet during overlap", 0, false, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tr := NewTracker(time.Second)
+			tr.Register(b, 5000, sampleLabels("original"))
+			_, ok := tr.Observe(x, 6000, b, 5000, newHeaderSSRC(1, 1), time.Unix(1, 0))
+			require.True(t, ok)
+			tr.Register(a, 4000, MediaLabels{CallID: "second", Role: RoleSender})
+			tr.Register(b, 5000, MediaLabels{CallID: "second", Role: RoleReceiver})
+			if tt.expire {
+				tr.SetNow(func() time.Time { return time.Unix(3, 0) })
+				tr.Cleanup()
+				require.Empty(t, tr.Snapshot())
+			}
+			if tt.ssrc != 0 {
+				res, matched := tr.Observe(a, 4000, b, 5000, newHeaderSSRC(2, tt.ssrc), time.Unix(3, 0))
+				require.True(t, matched)
+				require.Equal(t, "second", res.CallID)
+			}
+			first, _ := tr.Unregister("original")
+			require.True(t, first.RTPObserved)
+			_, ok = tr.Observe(a, 4000, b, 5000, newHeaderSSRC(3, 1), time.Unix(4, 0))
+			require.True(t, ok)
+			got, _ := tr.Unregister("second")
+			require.Equal(t, RTPDialogResult{MediaExpected: true, RTPObserved: true, OneWay: tt.wantOneWay}, got)
+		})
+	}
+}
+
+func TestDirectionSharedStreamOwnership(t *testing.T) {
+	tr := NewTracker(time.Second)
+	tr.Register("10.0.0.2", 5000, sampleLabels("original"))
+	_, ok := tr.Observe("10.0.0.1", 4000, "10.0.0.2", 5000, newHeader(1, 160), time.Unix(1, 0))
+	require.True(t, ok)
+	tr.Register("10.0.0.1", 4000, MediaLabels{CallID: "second", Role: RoleSender})
+	tr.Register("10.0.0.2", 5000, MediaLabels{CallID: "second", Role: RoleReceiver})
+	_, ok = tr.Observe("10.0.0.1", 4000, "10.0.0.2", 5000, newHeader(2, 320), time.Unix(2, 0))
+	require.True(t, ok)
+	got, _ := tr.Unregister("second")
+	require.Equal(t, RTPDialogResult{MediaExpected: true}, got)
+	got, _ = tr.Unregister("original")
+	require.True(t, got.RTPObserved)
+}
+
+func TestConcurrentNegotiatedRTP(t *testing.T) {
+	tr := NewTracker(time.Second)
+	register := func() {
+		tr.Register("10.0.0.1", 4000, MediaLabels{CallID: "call", Role: RoleSender, ReceiveLeg: CalleeToCaller})
+		tr.Register("10.0.0.2", 5000, MediaLabels{CallID: "call", Role: RoleReceiver, ReceiveLeg: CallerToCallee})
+	}
+	register()
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range 100 {
+			tr.Register("10.0.0.1", 4000, sampleLabels("other"))
+			tr.Unregister("other")
+		}
+	})
+	wg.Go(func() {
+		for range 200 {
+			tr.Observe("10.0.0.1", 4000, "10.0.0.2", 5000, newHeader(1, 160), time.Unix(1, 0))
+		}
+	})
+	wg.Go(func() {
+		for range 200 {
+			tr.Snapshot()
+		}
+	})
+	for range 100 {
+		tr.Replace("call")
+		register()
+		tr.Unregister("call")
+		register()
+	}
+	wg.Wait()
+	tr.Replace("call")
+	register()
+	_, ok := tr.Observe("10.0.0.1", 4000, "10.0.0.2", 5000, newHeader(1, 160), time.Unix(2, 0))
+	require.True(t, ok)
+	got, _ := tr.Unregister("call")
+	require.Equal(t, RTPDialogResult{MediaExpected: true, RTPObserved: true,
+		ExpectedLegs: CallerToCallee, ObservedLegs: CallerToCallee}, got)
+	require.Empty(t, tr.Snapshot())
+	require.Empty(t, tr.OwnedEndpoints("call"))
+}
+
+type firstOwnerCase struct {
+	name, source                         string
+	port                                 uint16
+	ssrc                                 uint32
+	unique, unknown, expire, keep, renew bool
+	wantOneWay                           bool
+}
+
+func TestDirectionFirstOwner(t *testing.T) {
+	const a, x = "10.0.0.1", "10.0.0.3"
+	tests := []firstOwnerCase{
+		{name: "unique", unique: true},
+		{name: "no packet during overlap"},
+		{name: "same SSRC", source: a, port: 4000, ssrc: 1, wantOneWay: true},
+		{name: "unknown second role", source: a, port: 4000, ssrc: 1, unknown: true, wantOneWay: true},
+		{name: "new SSRC", source: a, port: 4000, ssrc: 2, wantOneWay: true},
+		{name: "expired", source: a, port: 4000, ssrc: 1, expire: true, wantOneWay: true},
+		{name: "learned alias", source: a, port: 4100, ssrc: 2, wantOneWay: true},
+		{name: "second stream only", source: x, port: 6000, ssrc: 2},
+		{name: "second source collides", source: x, port: 6000, ssrc: 1, wantOneWay: true},
+		{name: "collision with unknown role", source: x, port: 6000, ssrc: 1, unknown: true, wantOneWay: true},
+		{name: "original ends first", source: a, port: 4000, ssrc: 1, keep: true, wantOneWay: true},
+		{name: "new revision", source: a, port: 4000, ssrc: 1, renew: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, tt.run)
+	}
+}
+
+func (tt firstOwnerCase) run(t *testing.T) {
+	const a, b, x = "10.0.0.1", "10.0.0.2", "10.0.0.3"
+	tr := NewTracker(time.Minute)
+	tr.Register(a, 4000, MediaLabels{CallID: "original", Role: RoleSender})
+	tr.Register(b, 5000, MediaLabels{CallID: "original", Role: RoleReceiver})
+	res, ok := tr.Observe(a, 4000, b, 5000, newHeaderSSRC(1, 1), time.Unix(1, 0))
+	require.True(t, ok)
+	require.Equal(t, "original", res.CallID)
+	if tt.port == 4100 {
+		_, learned := tr.LearnSourceAlias("original", b, 5000, a, tt.port)
+		require.True(t, learned)
+	}
+	sender, receiver := RoleSender, RoleReceiver
+	if tt.unknown {
+		sender, receiver = RoleUnknown, RoleUnknown
+	}
+	tr.Register(x, 6000, MediaLabels{CallID: "second", Role: sender})
+	if !tt.unique {
+		tr.Register(b, 5000, MediaLabels{CallID: "second", Role: receiver})
+	}
+	if tt.expire {
+		tr.SetNow(func() time.Time { return time.Unix(100, 0) })
+		tr.Cleanup()
+		require.Empty(t, tr.Snapshot())
+	}
+	if tt.ssrc != 0 {
+		res, ok = tr.Observe(tt.source, tt.port, b, 5000, newHeaderSSRC(2, tt.ssrc), time.Unix(101, 0))
+		require.True(t, ok)
+		require.True(t, res.Counted)
+		require.Equal(t, "second", res.CallID)
+		if tt.ssrc == 1 && !tt.expire {
+			snap := tr.Snapshot()
+			require.Len(t, snap, 1)
+			require.Equal(t, "original", snap[0].CallID)
+			require.Equal(t, uint64(2), snap[0].PacketsTotal)
+		}
+	}
+	endSecond := func() {
+		second, _ := tr.Unregister("second")
+		require.Equal(t, tt.ssrc == 2 || tt.expire, second.RTPObserved)
+	}
+	if !tt.keep {
+		endSecond()
+	}
+	if tt.renew {
+		tr.Replace("original")
+		tr.Register(a, 4002, MediaLabels{CallID: "original", Role: RoleSender})
+		tr.Register(b, 5002, MediaLabels{CallID: "original", Role: RoleReceiver})
+		_, ok = tr.Observe(a, 4002, b, 5002, newHeaderSSRC(3, 1), time.Unix(102, 0))
+		require.True(t, ok)
+	}
+	got, _ := tr.Unregister("original")
+	require.Equal(t, RTPDialogResult{MediaExpected: true, RTPObserved: true, OneWay: tt.wantOneWay}, got)
+	if tt.keep {
+		endSecond()
+	}
+}
+
+func TestDirectionBothEndpointsShared(t *testing.T) {
+	const a, b = "10.0.0.1", "10.0.0.2"
+	for _, tt := range []struct {
+		name             string
+		keepSenderShared bool
+	}{
+		{"one still shared", true},
+		{"both unique again", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tr := NewTracker(time.Minute)
+			tr.Register(a, 4000, sampleLabels("other"))
+			tr.Register(a, 4000, MediaLabels{CallID: "call", Role: RoleSender})
+			tr.Register(b, 5000, MediaLabels{CallID: "call", Role: RoleReceiver})
+			tr.Register(b, 5000, sampleLabels("third"))
+			tr.Replace("third")
+			if !tt.keepSenderShared {
+				tr.Unregister("other")
+			}
+			res, ok := tr.Observe(a, 4000, b, 5000, newHeader(1, 160), time.Unix(1, 0))
+			require.True(t, ok)
+			require.Equal(t, "call", res.CallID)
+			if tt.keepSenderShared {
+				tr.Unregister("other")
+			}
+			got, _ := tr.Unregister("call")
+			require.Equal(t, tt.keepSenderShared, got.OneWay)
+		})
+	}
+}

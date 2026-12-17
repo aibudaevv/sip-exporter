@@ -64,7 +64,9 @@ SIP metrics use a multi-layer label model. Most SIP metrics include **four base 
 > | **Base SIP** | SIP requests and status responses, SER/SEER/ISA/SCR/ASR/NER, SDC/ISS, RRD/SPD/TTR/PDD/ORD/LRD/PBD, VQ reports, sessions, registration health (`register_success_total`, `register_success_ratio`, `active_registrations`) | `carrier, ua_type, source_country, direction` |
 > | **Reg failure** | `register_failure_total` | `carrier, ua_type, source_country, direction, code` |
 > | **Retransmission** | `sip_retransmission_total` | `carrier, ua_type, source_country, direction, method` |
-> | **RTP** | `rtp_packets_total`, `rtp_packets_lost_total`, `rtp_duplicate_packets_total`, `rtp_out_of_order_total`, `rtp_jitter_milliseconds`, `rtp_pdv_milliseconds`, `rtp_mos_score`, `rtp_mos_f1`, `rtp_mos_f2`, `rtp_mos_adaptive`, `rtp_r_factor`, `rtp_burst_loss_density`, `rtp_gap_loss_density`, `rtp_active_streams` | `carrier, ua_type, codec, source_country, direction` |
+> | **RTP** | `rtp_duplicate_packets_total`, `rtp_out_of_order_total`, `rtp_pdv_milliseconds`, `rtp_mos_f1`, `rtp_mos_f2`, `rtp_mos_adaptive`, `rtp_r_factor`, `rtp_burst_loss_density`, `rtp_gap_loss_density`, `rtp_active_streams` | `carrier, ua_type, codec, source_country, direction` |
+> | **RTP media leg** | `rtp_packets_total`, `rtp_packets_lost_total`, `rtp_jitter_milliseconds`, `rtp_mos_score` | `carrier, ua_type, codec, source_country, direction, media_leg` |
+> | **RTP presence** | `rtp_leg_outcomes_total` | `carrier, ua_type, source_country, direction, media_leg, result` |
 > | **RTP dialog** | `rtp_oneway_calls_total`, `sessions_missing_rtp_total` | `carrier, ua_type, source_country, direction` |
 > | **RTP alias learned** | `rtp_endpoint_mismatch_total` | `carrier, direction, type` |
 > | **RTP alias active** | `rtp_alias_active` | `carrier, direction` |
@@ -719,7 +721,7 @@ Incremented when a call is **answered** (non-re-INVITE 200 OK on a dialog that r
 This is distinct from `sessions_missing_rtp_total`, which is evaluated at dialog teardown. FAS reports either from the periodic sweep after the configured threshold (plus the DTLS-SRTP grace where applicable), or at BYE after an independent 3s floor.
 
 - Pending entry is created at the 200 OK (only when SDP registered ≥1 media endpoint; held SDP `c=0.0.0.0` is excluded — no media is expected).
-- It is cleared once **≥2 forward RTP packets** reach the dialog's media endpoint (a single stray/spoofed packet must not mask a media-less call).
+- The exporter requires **at least two forward RTP packets in one stream** to confirm media. A duplicate of the first packet does not count.
 - At BYE, a media-less call is reported when answer→BYE is at least 3s; shorter calls are cleared without a signal. Session-Expires expiry clears the pending entry.
 
 | Config | Env var | Default |
@@ -736,10 +738,28 @@ rate(sip_exporter_fas_calls_total[5m])
 This heuristic uses SIP signaling and observed RTP, but does not decode audio. It detects answered calls without the expected media, not proof of fraud. Recognizing ringing tones or silence inside received audio is outside its scope. Known limitations:
 
 - **Adversarial defeat is inherent.** A party that controls the answering endpoint can send a short RTP burst (≥2 packets) to cancel the signal. The ≥2-packet gate only raises the bar against accidental/coincidental clears, not a determined adversary.
-- **Side-gated clearing (answer-side media required).** FAS is cleared only when media from the *answering* side is observed (it arrives at the offer/caller endpoint). Media from the *calling* side does **not** defeat FAS — a fraudster's false 200 OK can no longer be masked by the victim's own upstream RTP. This requires the INVITE offer SDP to have been cached; if the INVITE was not seen (exporter started mid-call, late offer), the originating side cannot be determined and FAS falls back to any-media-clears. Under NAT that remaps the answering side's source port, side detection degrades gracefully to that same fallback.
+- **RTP direction.** With a usable INVITE offer, the exporter checks the RTP destination
+  against the offer endpoints. If the offer was received but none of its endpoints can be
+  captured, the RTP source must match an endpoint in the answer. Packets sent to that
+  endpoint by the caller do not clear FAS. In this case, NAT that changes the answering
+  side's source IP or port can cause a false alert. If the offer was never cached, a
+  correlated stream in either direction can clear FAS.
 - **DTLS-SRTP grace (sweep path only).** When the answer SDP carries `a=fingerprint` (RFC 4572) or `a=crypto:` (RFC 4568 SDES), the sweep deadline receives a per-call grace (`fasSRTPGrace`, 15 s) on top of the base threshold, so ICE/DTLS setup does not false-positive on WebRTC-trunked calls. The BYE path uses `fasByeFloor` (3 s) regardless of SRTP — a fake `a=fingerprint` must not let a fraudster evade detection by hanging up within the grace window. Tradeoff: a WebRTC call that fails ICE and hangs up after 3 s may false-positive.
 - **Short dead-air calls reported at BYE.** A call that answered with no answer-side RTP and ends via BYE before the sweep threshold is reported at teardown when answer→BYE ≥ `fasByeFloor` (3 s), covering the common FAS pattern where the caller hangs up on dead air. Shorter calls (immediate abandonment) are excluded.
-- **Re-INVITE un-hold blind spot.** If the initial 200 OK carried held SDP (`c=0.0.0.0`, no pending entry created) and a later re-INVITE offers real media, the call is never FAS-tracked. Rare (hold→unhold without any prior RTP).
+- **Negotiated media.** A re-INVITE cancels a pending FAS check only when every audio section
+  matches by original `m=` position and the answer marks each one `inactive` or rejects it with
+  port zero (for example, `m=audio 0 RTP/AVP 8`). Missing or malformed audio lines and conflicting
+  directions leave the check in place. This includes a bare `m=audio 0`, invalid protocol tokens
+  such as `RTP//AVP`, invalid formats and port ranges extending past 65535. Each RTP format must
+  be a decimal payload type from 0 to 127. RTP ranges count RTP/RTCP pairs, so `65534/2`
+  overflows for RTP but fits two consecutive UDP ports without RTP. Resume does not
+  start a new check. An active `recvonly` answer can still trigger FAS because the detector
+  expects answer-side RTP even when the offerer alone sends media.
+- **IPv4 capture.** Audio sections with a hostname, IPv6 address or port range such as `5010/2`
+  count during negotiation. An active pair keeps a pending FAS check open even when neither
+  endpoint can be captured. The exporter registers only single-port IPv4 endpoints for RTP/RTCP
+  and uses `o=` only when both session and media `c=` lines are absent. An initial exchange
+  with no eligible endpoints does not start a FAS check.
 - **No audio-content analysis.** A fraudster streaming silence or comfort noise passes the media-established check.
 - **RTP capture dependency.** FAS reliability equals RTP capture completeness. SIP batches wait for userspace packet capacity; RTP admission is non-blocking and rejects packets when capacity is insufficient or an already-waiting SIP batch has priority (`rtp_dropped_total`). Correlate `rate(sip_exporter_rtp_dropped_total[5m])` with `fas_calls_total` before alerting — a spike in drops during high traffic can cause false FAS positives by losing the answer-side RTP.
 - **One-way media false positives.** Legitimate receive-only answering endpoints can trigger FAS because they do not send answer-side RTP. Account for such services in alert routing; per-endpoint filtering requires labels that identify those services.
@@ -842,19 +862,52 @@ counted; RTP without a correlated dialog is dropped.
 
 `{carrier="...",ua_type="...",codec="...",source_country="..."}` — `codec` is the RTP payload-type name resolved from SDP `a=rtpmap` (e.g. `PCMU`, `PCMA`, `opus`) with a static fallback table (RFC 3551). `source_country` is inherited from the SIP dialog (resolved at INVITE time).
 
-`sip_exporter_rtp_packets_total{carrier,ua_type,codec,source_country,direction}` *(counter)*: correlated RTP packets accepted by stream sequence accounting. Duplicate and out-of-order packets are counted separately and excluded here. This is not the total UDP traffic at the interface.
+### RTP direction and presence
 
-`sip_exporter_rtp_packets_lost_total{carrier,ua_type,codec,source_country,direction}` *(counter)*: packets detected as lost via RTP sequence-number gaps.
+`direction` describes the SIP call. The `media_leg` label identifies the RTP path relative
+to the original INVITE. `caller_to_callee` goes from the calling party to the called party
+and `callee_to_caller` goes the other way. Either party can send a re-INVITE without changing
+these roles. Mapping them to subscriber and carrier depends on the network topology.
+
+A destination match identifies the receiver. A source-only match identifies the sender.
+A learned alias inherits its SDP endpoint's role. Ambiguous SDP, shared endpoints and
+conflicting directions on one stream yield `unknown`. If capture starts mid-dialog, the
+original caller remains unknown even after a re-INVITE. Previously exported samples remain unchanged.
+
+`sip_exporter_rtp_leg_outcomes_total{carrier,ua_type,source_country,direction,media_leg,result}` *(counter)*
+counts each expected direction once at BYE 200 OK or dialog expiry. A direction has
+`result="observed"` if the sensor saw at least one RTP packet on it in the final media
+revision, even if the stream has since expired. Otherwise the result is `missing`.
+A bidirectional call with no RTP contributes two missing outcomes. Negotiated one-way
+audio contributes only its expected direction. Inactive, rejected and ambiguous revisions
+do not contribute. RTP presence alone does not establish that speech was audible.
+
+The exporter initializes both outcome counters at zero for each expected direction during
+SDP negotiation and the loss counter when the first RTP packet arrives. Renegotiation
+preserves existing series and their values. If an event occurs before Prometheus first
+scrapes that series, `rate()` cannot include that initial increment.
+
+The **RTP Quality by Media Direction** table shows packet loss, p95 jitter, mean MOS and
+the percentage of `observed` outcomes per direction over the query window. Without completed
+calls there is no presence estimate. After upgrading, the four directional metric families
+can have up to three series for each former series. For aggregate graphs, sum rates across
+`media_leg`. The directional table excludes historical series without the label.
+
+### RTP stream metrics
+
+`sip_exporter_rtp_packets_total{carrier,ua_type,codec,source_country,direction,media_leg}` *(counter)*: correlated RTP packets accepted by stream sequence accounting. Duplicate and out-of-order packets are counted separately and excluded here. This is not the total UDP traffic at the interface.
+
+`sip_exporter_rtp_packets_lost_total{carrier,ua_type,codec,source_country,direction,media_leg}` *(counter)*: packets detected as lost via RTP sequence-number gaps.
 
 `sip_exporter_rtp_duplicate_packets_total{carrier,ua_type,codec,source_country,direction}` *(counter)*: duplicate RTP packets detected (same sequence number as the previous packet, indicating retransmission or media loop).
 
 `sip_exporter_rtp_out_of_order_total{carrier,ua_type,codec,source_country,direction}` *(counter)*: out-of-order RTP packets detected (sequence number less than maxSeq, not a duplicate). High values indicate network reordering that can overwhelm jitter buffers.
 
-`sip_exporter_rtp_jitter_milliseconds{carrier,ua_type,codec,source_country,direction}` *(histogram, buckets 0.1..500 ms)*: smoothed interarrival jitter (RFC 3550 A.8).
+`sip_exporter_rtp_jitter_milliseconds{carrier,ua_type,codec,source_country,direction,media_leg}` *(histogram, buckets 0.1..500 ms)*: smoothed interarrival jitter (RFC 3550 A.8).
 
 `sip_exporter_rtp_pdv_milliseconds{carrier,ua_type,codec,source_country,direction}` *(histogram, buckets 1..500 ms)*: unsmoothed inter-packet deviation `|arrivalDelta − tsDelta|`. Unlike smoothed jitter, it preserves individual delay spikes. Only packets advancing the sequence contribute; duplicates, reordered packets and the first packet of a stream do not. Arrival time comes from kernel metadata (TPACKET_V3 in the current branch); a missing timestamp increments `rtp_kernel_timestamp_missing_total`. Interval differences cancel a constant clock offset, but not different clock frequencies. `direction` describes the SIP dialog: both RTP directions contribute to the same histogram, so their asymmetry cannot be isolated from it.
 
-`sip_exporter_rtp_mos_score{carrier,ua_type,codec,source_country,direction}` *(histogram, buckets 1.0..5.0)*: MOS-LQ estimated via the ITU-T G.107 E-model with a 60 ms jitter buffer assumption.
+`sip_exporter_rtp_mos_score{carrier,ua_type,codec,source_country,direction,media_leg}` *(histogram, buckets 1.0..5.0)*: MOS-LQ estimated via the ITU-T G.107 E-model with a 60 ms jitter buffer assumption.
 
 `sip_exporter_rtp_mos_f1{carrier,ua_type,codec,source_country,direction}` *(histogram, buckets 1.0..5.0)*: MOS-LQ with a strict jitter buffer (50 ms) — models low-latency endpoints that tolerate less jitter.
 
@@ -878,10 +931,44 @@ each successfully learned alias and never exposes an observed IP address or port
 It increases when an alias is learned and decreases when its dialog media revision is replaced,
 the call ends, or the dialog expires.
 
-> MOS and R-factor are sampled per stream once per second; the E-model uses G.113 codec Ie/Bpl
-> factors. Unknown codecs get a conservative default (Ie=10). Burst/gap density uses a simplified
-> heuristic inspired by RFC 3611: consecutive loss runs of ≥ 3 packets are classified as burst,
-> shorter runs as gap.
+**How to interpret RTP MOS and R-factor**
+
+The exporter estimates listening quality once per second for each stream. It adds the observed
+loss fraction to the estimated fraction discarded by the jitter buffer. Jitter up to the assumed
+buffer size causes no discard. Above that size, the model uses the relative overrun, capped at 50%.
+The combined fraction is bounded to 0–1 and converted to a percentage (`Ppl`).
+
+The simplified model assumes random loss (`BurstR = 1`). It uses
+[ITU-T G.107 (06/2015)](https://www.itu.int/rec/T-REC-G.107-201506-I/en), equation 7-29,
+to calculate `Ie_eff = Ie + (95 - Ie) × Ppl / (Ppl + Bpl)`. It bounds `R = 93.2 - Ie_eff`
+to 0–100 and the MOS from equation B-4 to 1.0–4.5. Results above 20% loss are extrapolations.
+The separate burst/gap metrics classify runs of at least three losses as bursts and shorter
+runs as gaps. These counts do not affect `BurstR`.
+
+The exporter uses fixed assumptions for codec impairment (`Ie`) and loss robustness (`Bpl`).
+[ITU-T G.113](https://www.itu.int/rec/T-REC-G.113/en), Table I.4, gives values for specific
+packet sizes and receiver packet loss concealment (PLC) methods. A passive sensor cannot
+determine the receiver's PLC method from RTP headers.
+
+The `codec` label preserves the name from SDP `a=rtpmap`, even if the name has no matching
+MOS profile. In that case the exporter uses the **Other** coefficients. Without an SDP
+mapping, the exporter uses the static RTP name if known, or `codec="other"` for unresolved
+payload types, including dynamic PTs (96–127). Profile selection ignores case.
+
+| Codec | Ie | Bpl |
+|---|---:|---:|
+| PCMU, PCMA, G.722, G722, opus | 0 | 10 |
+| G.726-32, G726-32 | 7 | 19 |
+| G.723, G723, G.723.1, G723.1 | 15 | 19 |
+| G.728, G728, G.729, G729 | 11 | 19 |
+| Other | 10 | 10 |
+
+> **Upgrading from 1.11.3** — The corrected loss calculation can lower all four RTP MOS
+> estimates and the R-factor. With PCMU, 5% loss and zero jitter, MOS falls from 4.30 to 3.18.
+> This crosses the example `RTPMOSLow` threshold of 3.5. Corrected profile selection for SDP
+> names such as `G729` and `pcmu` can also change MOS and R-factor even when network conditions
+> stay the same. Check the upgrade time when comparing historical values or investigating
+> new alerts. Endpoint-reported voice quality is unchanged.
 
 > **Correlation limitation:** RTP first matches an SDP-advertised endpoint by destination,
 > then by source fallback. A destination-correlated packet may learn one source-port alias for
@@ -895,9 +982,25 @@ the call ends, or the dialog expires.
 
 These counters are evaluated at dialog teardown (BYE 200 OK or Session-Expires expiry) and carry `carrier, ua_type, source_country, direction` (no `codec` label — they describe the dialog, not a single stream).
 
-`sip_exporter_rtp_oneway_calls_total{carrier,ua_type,source_country,direction}` *(counter)*: dialogs where 2+ media endpoints were registered (SDP from both parties) but RTP was observed in only one direction.
+`sip_exporter_rtp_oneway_calls_total{carrier,ua_type,source_country,direction}` *(counter)*: completed dialogs with unexpected one-way RTP in the last media revision.
 
-`sip_exporter_sessions_missing_rtp_total{carrier,ua_type,source_country,direction}` *(counter)*: dialogs with SDP media endpoints but no RTP observed at all.
+The exporter checks the INVITE offer and 200 OK answer ([RFC 3264 §6.1](https://www.rfc-editor.org/rfc/rfc3264#section-6.1))
+when each side has one active audio section eligible for capture at the same SDP `m=` position.
+Media attributes override session attributes. The default is `sendrecv`.
+A `sendonly`/`recvonly` pair in either order, or a `sendrecv` offer with a one-way answer,
+allows RTP in the agreed direction. Only reverse RTP still counts as a fault.
+When SDP allows RTP in both directions or the exporter cannot determine a unique pair and its direction
+from the eligible endpoints, the fallback counts dialogs with at least two registered
+endpoints and RTP observed on exactly one. This fallback applies if either endpoint is
+shared at teardown or the exporter observed RTP for this dialog while it was shared.
+On a shared destination, a matching stream or a unique source (including a learned alias)
+can identify the original dialog. The fallback still applies to that dialog after the overlap ends.
+A temporary overlap without RTP preserves the agreed direction. The `direction` label describes the SIP call.
+
+`sip_exporter_sessions_missing_rtp_total{carrier,ua_type,source_country,direction}` *(counter)*: dialogs with active SDP media endpoints at teardown and no RTP observed during the entire dialog.
+A successful re-INVITE replaces the media revision. The exporter excludes both endpoints
+of each inactive or rejected audio section. If no active endpoints remain, neither dialog counter
+increases. After resume, earlier RTP still prevents a missing-RTP event.
 
 > Both metrics rely on a persistent per-dialog RTP record that survives stream TTL expiry,
 > ensuring accurate detection even when RTP streams were cleaned up before dialog teardown.

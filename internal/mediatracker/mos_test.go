@@ -1,15 +1,103 @@
 package mediatracker
 
 import (
+	"fmt"
 	"math"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/aibudaevv/sip-exporter/internal/rtp"
+	"github.com/aibudaevv/sip-exporter/internal/sdp"
 )
+
+func TestCodecParamsAliases(t *testing.T) {
+	tests := []struct {
+		names []string
+		want  CodecParams
+	}{
+		{[]string{"PCMU", "pcmu", "PCMA", "PcMa", "pcma", "opus", "OPUS", "oPuS"}, CodecParams{Ie: 0, Bpl: 10}},
+		{[]string{"G.722", "G722", "g.722", "g722"}, CodecParams{Ie: 0, Bpl: 10}},
+		{[]string{"G.726-32", "G726-32", "g.726-32", "g726-32"}, CodecParams{Ie: 7, Bpl: 19}},
+		{[]string{"G.723", "G723", "g.723", "g723"}, CodecParams{Ie: 15, Bpl: 19}},
+		{[]string{"G.723.1", "G723.1", "g.723.1", "g723.1"}, CodecParams{Ie: 15, Bpl: 19}},
+		{[]string{"G.728", "G728", "g.728", "g728", "G.729", "G729", "g.729", "g729"}, CodecParams{Ie: 11, Bpl: 19}},
+		{[]string{"other", "G722.1", "G729D", "G726-24", "G723.10", "G..729"}, CodecParams{Ie: 10, Bpl: 10}},
+		{[]string{"", "G", "g.", "729", "X729", "PCM", "PCMU2", "opus1"}, CodecParams{Ie: 10, Bpl: 10}},
+	}
+	for _, tt := range tests {
+		for _, name := range tt.names {
+			t.Run(fmt.Sprintf("%q", name), func(t *testing.T) {
+				require.Equal(t, tt.want, codecParams(name))
+				allocs := testing.AllocsPerRun(100, func() {
+					_ = codecParams(name)
+				})
+				require.Zero(t, allocs)
+			})
+		}
+	}
+}
+
+func TestSnapshotSDPCodecQuality(t *testing.T) {
+	tests := []struct {
+		pt             uint8
+		rtpmap, label  string
+		wantR, wantMOS float64
+	}{
+		{18, "", "G.729", 70.7455, 3.6318},
+		{18, "G729", "G729", 70.7455, 3.6318},
+		{96, "g729", "g729", 70.7455, 3.6318},
+		{9, "", "G.722", 71.2769, 3.6563},
+		{9, "G722", "G722", 71.2769, 3.6563},
+		{97, "g.722", "g.722", 71.2769, 3.6563},
+		{8, "PcMa", "PcMa", 71.2769, 3.6563},
+		{4, "g723.1", "g723.1", 67.2909, 3.4675},
+		{99, "g.726-32", "g.726-32", 74.2, 3.7873},
+		{15, "g728", "g728", 70.7455, 3.6318},
+		{18, "G729D", "G729D", 63.5846, 3.2836},
+	}
+	for _, tt := range tests {
+		t.Run(fmt.Sprintf("PT%d_%s", tt.pt, tt.label), func(t *testing.T) {
+			body := fmt.Sprintf("v=0\r\nc=IN IP4 10.0.0.1\r\nm=audio 5004 RTP/AVP %d\r\n", tt.pt)
+			if tt.rtpmap != "" {
+				body += fmt.Sprintf("a=rtpmap:%d %s/8000\r\n", tt.pt, tt.rtpmap)
+			}
+			media := sdp.Parse([]byte(body))
+			require.Len(t, media, 1)
+			m := media[0]
+			tr := NewTracker(30 * time.Second)
+			tr.Register(m.IP, m.Port, MediaLabels{CallID: "test", SDPCodecs: m.Codecs, ClockRates: m.ClockRates})
+			start := time.Unix(1000, 0)
+			for seq := uint16(1); seq <= 100; seq++ {
+				if seq%30 == 0 {
+					continue // 3% loss, preserving the 20 ms clock across gaps.
+				}
+				h := rtp.Header{
+					Version: 2, SSRC: 1, PayloadType: tt.pt, SequenceNumber: seq, Timestamp: uint32(seq) * 160,
+				}
+				arrival := start.Add(time.Duration(seq) * 20 * time.Millisecond)
+				_, ok := tr.Observe("10.0.0.2", 5006, m.IP, m.Port, h, arrival)
+				require.True(t, ok)
+			}
+			stats := tr.Snapshot()
+			require.Len(t, stats, 1)
+			s := stats[0]
+			require.Equal(t, tt.label, s.Codec)
+			require.Equal(t, uint64(3), s.PacketsLost)
+			require.Zero(t, s.JitterMs)
+			require.InDelta(t, tt.wantR, s.RFactor, 0.0001)
+			for _, mos := range []float64{s.MOS, s.MOSF1, s.MOSF2, s.MOSAdaptive} {
+				require.InDelta(t, tt.wantMOS, mos, 0.0001)
+			}
+		})
+	}
+}
 
 func TestMOSFromR(t *testing.T) {
 	require.InDelta(t, 1.0, mosFromR(-10), 0.0001) // R<0 → 1.0
 	require.InDelta(t, 1.0, mosFromR(0), 0.0001)   // R=0 → 1.0
+	require.InDelta(t, 1.0, mosFromR(5), 0.0001)   // polynomial dips below 1 for small positive R
 	require.InDelta(t, 4.5, mosFromR(100), 0.0001) // R=100 → 4.5
 	require.InDelta(t, 4.5, mosFromR(150), 0.0001) // R>100 → 4.5
 	// mid-range is within [1,4.5]
@@ -17,25 +105,74 @@ func TestMOSFromR(t *testing.T) {
 	require.True(t, mid > 1.0 && mid < 4.5)
 }
 
-func TestComputeMOSPCMUClean(t *testing.T) {
-	// G.711, no loss/jitter → R=93.2 → MOS≈4.41
-	mos := ComputeMOS("PCMU", 0, 0)
-	require.InDelta(t, 4.41, mos, 0.02)
+func TestPacketLossQuality(t *testing.T) {
+	// G.107 (06/2015), equations 7-29 and B-4, with R0=93.2, BurstR=1
+	// and the exporter's assumed Ie/Bpl values. Loss inputs are fractions.
+	tests := []struct {
+		name, codec          string
+		loss, wantR, wantMOS float64
+	}{
+		{"clean", "PCMU", 0, 93.2, 4.4093},
+		{"one percent", "PCMU", 0.01, 84.5636, 4.1842},
+		{"three percent", "PCMU", 0.03, 71.2769, 3.6563},
+		{"five percent", "PCMU", 0.05, 61.5333, 3.1791},
+		{"ten percent", "PCMU", 0.10, 45.7, 2.3511},
+		{"twenty percent", "PCMU", 0.20, 29.8667, 1.6035},
+		{"G.726-32", "G.726-32", 0.05, 67.8667, 3.4954},
+		{"G.723", "G.723", 0.10, 50.6138, 2.6072},
+		{"G.729", "G.729", 0.05, 64.7, 3.3396},
+		{"unknown", "other", 0.05, 54.8667, 2.8314},
+		{"unknown at full loss", "other", 1, 5.9273, 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.InDelta(t, tt.wantR, ComputeRFactor(tt.codec, tt.loss, 0), 0.0001)
+			require.InDelta(t, tt.wantMOS, ComputeMOS(tt.codec, tt.loss, 0), 0.0001)
+		})
+	}
 }
 
-func TestComputeMOSPCMULossReducesMOS(t *testing.T) {
-	clean := ComputeMOS("PCMU", 0, 0)
-	degraded := ComputeMOS("PCMU", 0.05, 0) // 5% loss
-	require.Less(t, degraded, clean)
-	// R = 93.2 - ie_eff(0.05) ≈ 88.47 → MOS ≈ 4.30
-	require.InDelta(t, 4.30, degraded, 0.02)
+func TestMOSLossMonotonicity(t *testing.T) {
+	for _, codec := range []string{"PCMU", "PCMA", "G.722", "opus", "G.726-32", "G.723", "G.728", "G.729", "other"} {
+		t.Run(codec, func(t *testing.T) {
+			previous := 4.5
+			for percent := range 101 {
+				mos := ComputeMOS(codec, float64(percent)/100, 0)
+				require.GreaterOrEqual(t, mos, 1.0, "loss %d%%", percent)
+				require.LessOrEqual(t, mos, previous, "loss %d%%", percent)
+				previous = mos
+			}
+		})
+	}
+}
+
+func TestMOSJitterBufferThresholds(t *testing.T) {
+	tests := []struct {
+		name     string
+		bufferMs float64
+		compute  func(string, float64, float64) float64
+	}{
+		{"strict", 50, ComputeMOSF1},
+		{"default", 60, ComputeMOS},
+		{"generous", 200, ComputeMOSF2},
+		{"adaptive", 500, ComputeMOSAdaptive},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.InDelta(t, 4.4093, tt.compute("PCMU", 0, tt.bufferMs-1), 0.0001)
+			require.InDelta(t, 4.4093, tt.compute("PCMU", 0, tt.bufferMs), 0.0001)
+			// A 5% buffer overrun adds 5 percentage points of effective loss.
+			require.InDelta(t, 3.1791, tt.compute("PCMU", 0, tt.bufferMs*1.05), 0.0001)
+			require.InDelta(t, 2.3511, tt.compute("PCMU", 0.05, tt.bufferMs*1.05), 0.0001)
+		})
+	}
 }
 
 func TestComputeMOSPCMUHighJitterReducesMOS(t *testing.T) {
 	// jitter 150ms > JB 60ms → discard rate capped at 0.5 → effective loss 0.5
 	mos := ComputeMOS("PCMU", 0, 150)
 	require.Less(t, mos, 3.0, "high jitter must degrade MOS significantly")
-	require.InDelta(t, 2.47, mos, 0.03)
+	require.InDelta(t, 1.1030, mos, 0.0001)
 }
 
 func TestComputeMOSPCMULowJitterNoDiscard(t *testing.T) {
@@ -89,10 +226,8 @@ func TestComputeMOSG723LowerThanG726(t *testing.T) {
 
 func TestComputeMOSHighLossClampsEffLoss(t *testing.T) {
 	// loss=0.6 + jitter-discard=0.5 → effLoss=1.1 → clamped to 1.0
-	// Without clamp: effLoss=1.1 would produce negative R → MOS < 1.0
-	// With clamp: effLoss=1.0 → R = 93.2 - ieEff(1.0) ≈ low but ≥ 1.0
-	mos := ComputeMOS("PCMU", 0.6, 150)
-	require.GreaterOrEqual(t, mos, 1.0, "effLoss>1 must clamp, MOS must not go below 1.0")
+	require.InDelta(t, 1.0023, ComputeMOS("PCMU", 0.6, 150), 0.0001)
+	require.InDelta(t, 1.0023, ComputeMOS("PCMU", 1.1, 0), 0.0001)
 }
 
 func TestComputeRFactorPCMUClean(t *testing.T) {
